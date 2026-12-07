@@ -24,6 +24,7 @@ anything gdb can do still works.
 |---|---|
 | **Overview** | Each CPU (running process or scheduler, interrupt-disable depth); a live process state machine; the process table with the wait channel each sleeping process is blocked on; physical memory usage; every spinlock with its holder (and, on x86, its acquire call stack). Updates **while the kernel runs**. |
 | **CPU & Stack** | Backtrace with arguments and registers per CPU. Control registers are decoded (`eflags`/`cr0`/`cr3` on x86; `sstatus`/`scause`/`satp` on RISC-V) and changes are highlighted. A gdb expression box (`proc->name` works on x86 too, even though `proc` is a per-CPU variable), plus a breakpoint list. |
+| **User Stack** | One process's user stack, word by word, read through its own page table: return addresses (with function names from the user program), saved frame pointers and the call chain, pointers into the stack, and saved copies of `struct trapframe`, found by their contents. That is exactly what signal delivery builds (CS 461 hw5, the MIT alarm lab), so students can check their kernel's work. It also says where the process will resume in user mode, including the x86-64 detail that `sysretq` returns to `%rcx`, not `tf->rip`. |
 | **Page Tables** | The page-table tree of any process or a CPU's live root (x86-64 4-level, RISC-V Sv39), with PTE flags. A VA → PA translator showing the bit split and each level of the walk, and the exact level where a walk fails. |
 | **Physical Memory** | Every 4 KB frame colored by owner: free, page table, user page, kernel stack, per-CPU, and so on. Frames mapped by more than one PTE are highlighted, which is what dedup and copy-on-write produce. Hover for the owner; click to jump to the mapping. |
 | **File System** | The disk (fs.img) as a block map: boot, superblock, log, inodes, bitmap, and used/free data blocks, with hover to see which file owns a block. The directory tree; each inode's block pointers (direct, indirect, and double-indirect for large-file assignments) and contents. A consistency check flags bad block pointers, blocks claimed twice, and bitmap disagreements. Plus the kernel's caches: buffer cache in LRU order, inode cache, log, open-file table with the processes holding each file. |
@@ -33,6 +34,34 @@ anything gdb can do still works.
 Fields students add to `struct proc` (e.g. an alarm counter or trace mask) show up
 automatically as extra columns, because all layouts come from the kernel's DWARF
 debug info.
+
+### From the kernel into user code
+
+**→ User** (F7) continues until the process on the selected CPU next returns to
+user mode, and stops at its first user instruction: after a system call, after an
+interrupt, or in a signal handler the kernel just set up. kscope loads that
+program's symbols into gdb, so the source view switches to the user program and
+Step and Next work in user code. From the User Stack tab you can do the same for
+any process.
+
+### Record and replay
+
+**● Record** saves the session to one `.kscope` file: everything the UI was shown
+(console, process snapshots, stops, trace events, crashes) and, at every stop, a copy
+of guest RAM and the disk image. Pages are stored once and deduplicated, so a
+recording is usually around a megabyte. The browser offers it as a download, so it
+also works for remote sessions. To start recording at boot, use `--record`.
+
+```
+kscope replay 20261206-195650.kscope
+```
+
+opens it in the same UI, with a timeline to move between stops (arrow keys, Page
+Up/Down, or Play). Page tables, physical memory, the file system and user stacks are
+recomputed from the saved memory. Replay needs only Python and aiohttp: no QEMU, gdb,
+compiler or kernel tree. A student can send a recording of a crash to a TA, and an
+instructor can keep a lecture demo. Expressions cannot be evaluated in a replay,
+since there is no live debugger.
 
 ## Install
 
@@ -97,10 +126,14 @@ kscope [DIR]                 kernel source directory (default: .); the kernel is
   --tailscale                also listen on this machine's Tailscale address
   --token T                  fixed access token (default: random; or KSCOPE_TOKEN)
   --gdb PATH                 which gdb to use
+  --record [FILE]            record from boot (default: .kscope/recordings/<time>.kscope)
+
+kscope replay FILE.kscope    open a recording (no QEMU or gdb needed)
 ```
 
-Keyboard: F5 continue, F6 pause, F10 next, F11 step, Shift+F11 finish. Click a line
-number to toggle a breakpoint; click the console to type into the xv6 shell.
+Keyboard: F5 continue, F6 pause, F7 run to user mode, F10 next, F11 step, Shift+F11
+finish. Click a line number to toggle a breakpoint; click the console to type into
+the xv6 shell. In a replay: ← → move between moments, Page Up/Down between stops.
 
 ## How it works
 
@@ -128,6 +161,14 @@ number to toggle a breakpoint; click the console to type into the xv6 shell.
   so adding a kernel means adding a profile.
 * **The file system** is read from fs.img directly (QEMU writes through to it) and
   from the kernel's caches in RAM.
+* **User stacks** are read through the process's page table. **→ User** sets a
+  breakpoint on the kernel's return-to-user instructions (`iretq`/`sysretq`, or `sret`
+  in the trampoline page), conditional on that process's page table being loaded
+  (`cr3`/`satp`), then steps once more into user code.
+* **Recordings** are zip files: the messages sent to the UI, plus RAM pages and disk
+  blocks saved by content hash at each stop. Free xv6 pages (junk bytes plus a
+  free-list pointer) are stored as a few bytes each. A replay runs the same profile
+  code on the saved memory.
 
 ## Security
 
@@ -175,8 +216,9 @@ match = "^remap$"
 text = "Update the existing PTE instead of calling mappages() again."
 ```
 
-`examples/lenses/` has complete examples for UIC CS 461 (xv6 x86-64, hw1–hw7) and
-MIT 6.1810 labs (xv6-riscv). `disable` is a nudge, not a lock: students run kscope
+Tabs are `overview`, `cpu`, `userstack`, `pagetable`, `physmem`, `fs`, `timeline` and
+`crash`. `examples/lenses/` has complete examples for UIC CS 461 (xv6 x86-64, hw1–hw7)
+and MIT 6.1810 labs (xv6-riscv). `disable` is a nudge, not a lock: students run kscope
 on their own machines.
 
 ## For instructors
@@ -187,7 +229,10 @@ on their own machines.
   semester, or put assignment-specific ones in a lens.
 * Nothing is changed in the kernel and no instrumentation is needed, so kscope
   works on any student branch.
-* It runs locally and sends nothing anywhere.
+* It runs locally and sends nothing anywhere. Recordings stay on disk until someone
+  shares the file; they contain the kernel sources and the guest's memory.
+* Ask students to attach a recording when they report a crash: you can open it with
+  `kscope replay` without their code or toolchain.
 
 ## Development
 
@@ -202,9 +247,8 @@ The web UI is plain ES modules in `kscope/web/` with no build step.
 
 ## Roadmap
 
-* **Done in phase 2:** the file system view, the xv6-riscv profile, and lenses.
-* **Next:** a signal-delivery view of the user stack; user-program symbols (step
-  from the kernel into user code); record and replay of sessions.
+* **Done:** the file system view, the xv6-riscv profile, lenses, the user-stack view,
+  stepping from the kernel into user code, and record/replay.
 * **Phase 3:** a Linux profile (task tree, VMAs, slab, runqueues, modules; built on
   `scripts/gdb` and drgn).
 
