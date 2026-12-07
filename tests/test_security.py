@@ -5,8 +5,8 @@ import unittest
 
 from aiohttp.test_utils import AioHTTPTestCase
 
-from kscope.mi import GdbMI, MIError
-from kscope.server import Server
+from kernelscope.mi import GdbMI, MIError
+from kernelscope.server import Server
 
 
 class FakeSession:
@@ -72,7 +72,7 @@ class RecordingFileTest(unittest.TestCase):
         import tempfile
         import zipfile
 
-        from kscope.replay import ReplaySession
+        from kernelscope.replay import ReplaySession
         d = tempfile.mkdtemp()
         path = os.path.join(d, "evil.kscope")
         with zipfile.ZipFile(path, "w") as z:

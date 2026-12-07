@@ -1,27 +1,43 @@
 [build-system]
-requires = ["setuptools>=64"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "kscope"
-version = "0.1.0"
+name = "kernelscope"
+dynamic = ["version"]
 description = "See inside a teaching kernel while it runs: a web-based visual debugger for xv6 on QEMU"
 readme = "README.md"
 requires-python = ">=3.9"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = ["aiohttp>=3.8"]
+keywords = ["xv6", "kernel", "operating systems", "debugger", "visualization", "qemu", "gdb", "education"]
 classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Web Environment",
+  "Intended Audience :: Education",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: MacOS",
   "Programming Language :: Python :: 3",
   "Topic :: Education",
   "Topic :: Software Development :: Debuggers",
   "Topic :: System :: Operating System Kernels",
 ]
 
+[project.urls]
+Homepage = "https://github.com/xjtuwxg/kernelscope"
+Source = "https://github.com/xjtuwxg/kernelscope"
+Issues = "https://github.com/xjtuwxg/kernelscope/issues"
+
 [project.scripts]
-kscope = "kscope.cli:main"
+kernelscope = "kernelscope.cli:main"
+kscope = "kernelscope.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "kernelscope.__version__" }
 
 [tool.setuptools.packages.find]
-include = ["kscope*"]
+include = ["kernelscope*"]
 
 [tool.setuptools.package-data]
-kscope = ["web/*", "web/**/*", "gdbside/*.py"]
+kernelscope = ["web/*", "web/**/*", "gdbside/*.py"]

@@ -5,10 +5,10 @@ import struct
 import tempfile
 import unittest
 
-from kscope.memview import BadAddress, Layout, Obj, PhysMem
-from kscope.mi import parse_line
-from kscope.profiles.xv6_x86_64 import Xv6X86_64, decode_pf_err, flag_str
-from kscope.server import _js
+from kernelscope.memview import BadAddress, Layout, Obj, PhysMem
+from kernelscope.mi import parse_line
+from kernelscope.profiles.xv6_x86_64 import Xv6X86_64, decode_pf_err, flag_str
+from kernelscope.server import _js
 
 
 class MIParserTest(unittest.TestCase):
@@ -144,7 +144,7 @@ class Sv39Test(unittest.TestCase):
     """RISC-V Sv39 walks on RAM that starts at 0x80000000, like QEMU virt."""
 
     def setUp(self):
-        from kscope.profiles import pagetables as pt
+        from kernelscope.profiles import pagetables as pt
         self.pt = pt
         self.ram = FakeRAM(1 << 22)
         base = 0x80000000
@@ -186,7 +186,7 @@ class Sv39Test(unittest.TestCase):
 
 class DefinesTest(unittest.TestCase):
     def test_expressions(self):
-        from kscope.profiles.xv6_common import parse_defines
+        from kernelscope.profiles.xv6_common import parse_defines
         with tempfile.NamedTemporaryFile("w", suffix=".h", delete=False) as f:
             f.write("#define KERNBASE 0x80000000L\n#define PHYSTOP (KERNBASE + 128*1024*1024)\n"
                     "#define BSIZE 1024  // block size\n#define NINDIRECT (BSIZE / sizeof(uint))\n"
@@ -211,7 +211,7 @@ class LensTest(unittest.TestCase):
         return f.name
 
     def test_valid_json(self):
-        from kscope.lens import load_lens
+        from kernelscope.lens import load_lens
         p = self._write('{"title": "HW3", "tabs": ["overview", "physmem"], "disable": ["pagetable.tree"],'
                         ' "trace": ["traps"], "hints": [{"match": "^remap$", "text": "update the PTE"}]}')
         lens = load_lens(p)
@@ -219,7 +219,7 @@ class LensTest(unittest.TestCase):
         self.assertTrue(lens.disabled("pagetable.tree"))
 
     def test_rejects_mistakes(self):
-        from kscope.lens import LensError, load_lens
+        from kernelscope.lens import LensError, load_lens
         for bad in ('{"tabz": []}', '{"disable": ["everything"]}', '{"tabs": ["nope"]}',
                     '{"trace": ["ftrace"]}', '{"hints": [{"match": "("}]}', '{"watch": ["$_shell(\\"id\\")"]}'):
             with self.assertRaises(LensError, msg=bad):
@@ -227,7 +227,7 @@ class LensTest(unittest.TestCase):
 
     def test_bundled_examples_load(self):
         import glob
-        from kscope.lens import load_lens
+        from kernelscope.lens import load_lens
         try:
             import tomllib  # noqa: F401
         except ImportError:
@@ -245,7 +245,7 @@ class UserStackTest(unittest.TestCase):
                  "r14", "r15", "trapno", "err", "rip", "cs", "rflags", "rsp", "ss"]
 
     def setUp(self):
-        from kscope.profiles.userstack import build_view
+        from kernelscope.profiles.userstack import build_view
         self.build_view = build_view
         r = self.ram = FakeRAM()
         r.put64(0x10000, 0x11000 | 0x7)
@@ -328,8 +328,8 @@ class RecordingTest(unittest.TestCase):
         shutil.rmtree(self.dir, ignore_errors=True)
 
     def test_round_trip(self):
-        from kscope.recorder import Recorder, Recording, SnapMem
-        from kscope.replay import ReplaySession
+        from kernelscope.recorder import Recorder, Recording, SnapMem
+        from kernelscope.replay import ReplaySession
 
         prof = Xv6X86_64(self.dir)
         mem, layout = self.mem, Layout({"types": {}, "symbols": {}})
@@ -391,7 +391,7 @@ class RecordingTest(unittest.TestCase):
 
 class BootHelpersTest(unittest.TestCase):
     def test_x86_call_len(self):
-        from kscope.profiles.boot import x86_call_len
+        from kernelscope.profiles.boot import x86_call_len
         self.assertEqual(x86_call_len(bytes.fromhex("e8 10 00"), 16), 3)              # call rel16
         self.assertEqual(x86_call_len(bytes.fromhex("66 e8 10 00 00 00"), 16), 6)     # call rel32 in real mode
         self.assertEqual(x86_call_len(bytes.fromhex("e8 10 00 00 00"), 32), 5)
@@ -405,7 +405,7 @@ class BootHelpersTest(unittest.TestCase):
         self.assertIsNone(x86_call_len(b"", 32))
 
     def test_line_map(self):
-        from kscope.profiles.boot import LineMap
+        from kernelscope.profiles.boot import LineMap
         m = LineMap()
         m.add("bootasm.S", [(0x7c00, 13), (0x7c01, 16), (0x7c03, 17)])
         m.add("entry.S", [(0xffff800000100020, 47), (0xffff800000100022, 48), (0xffff8000001000cc, 124)],
@@ -446,7 +446,7 @@ class BootHelpersTest(unittest.TestCase):
 
 class SourceIndexTest(unittest.TestCase):
     def test_definitions(self):
-        from kscope.srcindex import SourceIndex
+        from kernelscope.srcindex import SourceIndex
         d = tempfile.mkdtemp()
         try:
             with open(os.path.join(d, "proc.h"), "w") as f:
@@ -479,7 +479,7 @@ class SourceIndexTest(unittest.TestCase):
 class PendingBreakpointTest(unittest.TestCase):
     def test_breakpoints_wait_for_boot(self):
         import asyncio
-        from kscope.session import Session
+        from kernelscope.session import Session
         d = tempfile.mkdtemp()
         try:
             for n in ("proc.h", "swtch.S", "memlayout.h"):

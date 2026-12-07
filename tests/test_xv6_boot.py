@@ -15,8 +15,8 @@ import shutil
 import tempfile
 import unittest
 
-from kscope.profiles import detect_profile
-from kscope.session import Session
+from kernelscope.profiles import detect_profile
+from kernelscope.session import Session
 
 
 async def _until(cond, timeout=40):
@@ -183,7 +183,7 @@ class _Boot:
             # stop recording and replay it
             info = await s.record(False)
             self.assertGreaterEqual(info["stops"], 2)
-            from kscope.replay import ReplaySession
+            from kernelscope.replay import ReplaySession
             rs = ReplaySession(rec_path)
             try:
                 stops = [i for i, m in enumerate(rs.moments) if m["kind"] == "stop"]

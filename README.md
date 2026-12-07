@@ -1,6 +1,9 @@
-# kscope
+# kernelscope (kscope)
 
-**See inside a teaching kernel while it runs.** kscope boots xv6 in QEMU and gives
+[![PyPI](https://img.shields.io/pypi/v/kernelscope)](https://pypi.org/project/kernelscope/)
+[![CI](https://github.com/xjtuwxg/kernelscope/actions/workflows/ci.yml/badge.svg)](https://github.com/xjtuwxg/kernelscope/actions/workflows/ci.yml)
+
+**See inside a teaching kernel while it runs.** kernelscope (command: `kscope`) boots xv6 in QEMU and gives
 you a browser view of the live kernel: processes, CPUs, page tables, physical memory,
 the file system, locks, a system-call timeline, a source-level debugger, and a *crash
 doctor* that explains panics, page faults and triple faults.
@@ -90,7 +93,7 @@ since there is no live debugger.
 
 ## Install
 
-### Option 1: pip / pipx (Linux, WSL2, macOS)
+### Option 1: pipx or uv (Linux, WSL2, macOS)
 
 Requires make, Python 3.9+, and what your course already uses to build xv6:
 
@@ -101,20 +104,26 @@ Requires make, Python 3.9+, and what your course already uses to build xv6:
   expects one
 
 ```
-pipx install git+https://github.com/<org>/kscope      # or: pip install .
-cd xv6-public && kscope
+pipx install kernelscope          # or: uv tool install kernelscope
+cd xv6-public && kscope           # "kernelscope" works too
 ```
+
+The package is called `kernelscope` (the name `kscope` on PyPI belongs to another
+project); it installs two equivalent commands, `kscope` and `kernelscope`. To try the
+latest development version: `pipx install git+https://github.com/xjtuwxg/kernelscope`.
 
 ### Option 2: Docker (any OS, including Apple Silicon)
 
 Everything (QEMU, both cross toolchains, gdb, kscope) is in the image:
 
 ```
-docker build -t kscope .
 cd xv6-public
-docker run --rm -it -p 127.0.0.1:8461:8461 -v "$PWD":/xv6 --user "$(id -u):$(id -g)" kscope
+docker run --rm -it -p 127.0.0.1:8461:8461 -v "$PWD":/xv6 --user "$(id -u):$(id -g)" \
+    ghcr.io/xjtuwxg/kernelscope
 # open the http://localhost:8461/?token=... link it prints
 ```
+
+(Or build it yourself from this repository: `docker build -t kernelscope .`)
 
 ### On a remote machine (SSH or Tailscale)
 
@@ -179,7 +188,7 @@ xv6 shell. In a replay: ← → move between moments, Page Up/Down between stops
   those layouts. This costs nothing to the guest and works while it runs, which is
   how the Overview stays live. Every pointer is bounds-checked, because student
   kernels are often corrupted.
-* **OS profiles** (`kscope/profiles/`) hold all kernel-specific knowledge: where
+* **OS profiles** (`kernelscope/profiles/`) hold all kernel-specific knowledge: where
   the process table is, how to find each CPU's current process, how to read page
   tables, what a panic message means. The two xv6 profiles share a base class and
   a file-system decoder, and page-table formats are pluggable (`pagetables.py`).
@@ -251,7 +260,7 @@ on their own machines.
 
 * Lenses (above) are the main way to adapt kscope to an assignment.
 * Built-in panic explanations are a plain list of regex → text in each profile
-  (`PANIC_HINTS` in `kscope/profiles/xv6_*.py`). Add the mistakes you see every
+  (`PANIC_HINTS` in `kernelscope/profiles/xv6_*.py`). Add the mistakes you see every
   semester, or put assignment-specific ones in a lens.
 * Nothing is changed in the kernel and no instrumentation is needed, so kscope
   works on any student branch.
@@ -269,7 +278,11 @@ KSCOPE_XV6=../xv6-public KSCOPE_XV6_RISCV=../xv6-riscv \
   .venv/bin/python -m unittest tests.test_xv6_boot                         # boots both kernels
 ```
 
-The web UI is plain ES modules in `kscope/web/` with no build step.
+The web UI is plain ES modules in `kernelscope/web/` with no build step.
+
+To release: bump `__version__` in `kernelscope/__init__.py`, commit, and push a tag
+`vX.Y.Z`. GitHub Actions then runs the tests and publishes the package to PyPI and
+the Docker image to `ghcr.io/xjtuwxg/kernelscope`.
 
 ## Roadmap
 

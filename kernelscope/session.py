@@ -221,11 +221,11 @@ class Session(Queries):
         self.breakpoints: dict[int, dict] = {}
         self.internal_bps: dict[int, str] = {}
         self.trace_groups: set[str] = set()
-        self._stopped_evt = asyncio.Event()
+        self._stopped_evt_obj: asyncio.Event | None = None
         self._transient = 0
         self._tasks: list[asyncio.Task] = []
         self._gen = 0  # incremented on every (re)start; stale callbacks check it
-        self._ops_lock = asyncio.Lock()
+        self._ops_lock_obj: asyncio.Lock | None = None
         self.user_faults: list[dict] = []
         self._to_user: dict | None = None      # pending "run until this process is in user mode"
         self._user_syms: str | None = None     # user program whose symbols gdb has loaded
@@ -236,6 +236,20 @@ class Session(Queries):
 
     async def _noop(self, msg: dict) -> None:
         pass
+
+    # Made on first use, inside the event loop: on Python 3.9 an Event or Lock
+    # created before asyncio.run() belongs to a different loop.
+    @property
+    def _stopped_evt(self) -> asyncio.Event:
+        if self._stopped_evt_obj is None:
+            self._stopped_evt_obj = asyncio.Event()
+        return self._stopped_evt_obj
+
+    @property
+    def _ops_lock(self) -> asyncio.Lock:
+        if self._ops_lock_obj is None:
+            self._ops_lock_obj = asyncio.Lock()
+        return self._ops_lock_obj
 
     # Every message for the UI goes through here, so a recording sees all of them.
     @property
