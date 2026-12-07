@@ -5,6 +5,7 @@ export const S = {
   crash: null, events: [], breakpoints: [], trace: [], traceAvailable: [], syscallNames: {},
   userFaults: [], selectedCpu: 0, prevRegs: {},
   lens: null, lensAvailable: [], lensNotes: [], features: {},
+  recording: null, replay: null,
 };
 
 export const featureOff = (f) => !!S.lens?.disable?.includes(f);
@@ -50,9 +51,12 @@ function handle(m) {
         crash: m.crash, events: m.events || [], breakpoints: m.breakpoints || [], trace: m.trace || [],
         traceAvailable: m.trace_available || [], syscallNames: m.syscall_names || {},
         lens: m.lens, lensAvailable: m.available || [], lensNotes: m.notes || [], features: m.features || {},
+        userFaults: m.user_faults || [], recording: m.recording || null, replay: m.replay || null,
+        detail: m.detail || "",
       });
       emit("lens");
       emit("hello", m);
+      emit("replay");
       emit("state"); emit("stopped"); emit("snapshot"); emit("crash"); emit("events-reset"); emit("breakpoints"); emit("trace");
       break;
     case "reset":
@@ -80,6 +84,7 @@ function handle(m) {
       break;
     }
     case "breakpoints": S.breakpoints = m.list; emit("breakpoints"); break;
+    case "recording": S.recording = m.recording; emit("recording", m); break;
     case "trace": S.trace = m.groups; emit("trace"); break;
     case "lens":
       Object.assign(S, { lens: m.lens, lensAvailable: m.available || [], lensNotes: m.notes || [], features: m.features || S.features });

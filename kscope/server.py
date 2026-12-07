@@ -6,13 +6,13 @@ import asyncio
 import hmac
 import json
 import os
+import re
 import secrets
 import traceback
 from urllib.parse import urlsplit
 
 from aiohttp import WSMsgType, web
 
-from .session import Session
 
 WEB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 _JS_SAFE = (1 << 53) - 1
@@ -47,7 +47,7 @@ open it could run commands as you.</p></body></html>"""
 
 
 class Server:
-    def __init__(self, session: Session, token: str | None = None, port: int = 8461):
+    def __init__(self, session, token: str | None = None, port: int = 8461):
         self.session = session
         self.clients: set[web.WebSocketResponse] = set()
         self.token = token or secrets.token_urlsafe(24)
@@ -131,6 +131,14 @@ class Server:
             if cmd == "run":
                 await s.run_control(a["action"], a.get("thread"))
                 result = None
+            elif cmd == "to_user":
+                result = await s.run_to_user(a.get("thread"), int(a["pid"]) if a.get("pid") is not None else None)
+            elif cmd == "userstack":
+                result = await asyncio.to_thread(s.user_stack, int(a["pid"]))
+            elif cmd == "record":
+                result = await s.record(bool(a["on"]))
+            elif cmd == "seek":
+                result = await s.seek(int(a["index"]))
             elif cmd == "console":
                 await s.console_input(a["data"])
                 result = None
@@ -165,7 +173,7 @@ class Server:
                 asyncio.create_task(s.restart())
                 result = None
             elif cmd == "snapshot":
-                await s._push_snapshot(force=True)
+                await s.refresh()
                 result = None
             else:
                 raise ValueError(f"unknown command {cmd!r}")
@@ -187,6 +195,17 @@ class Server:
             return web.FileResponse(os.path.join(WEB, "index.html"),
                                     headers={"Cache-Control": "no-cache"})
 
+        async def recording(req):
+            name = req.match_info["name"]
+            d = getattr(self.session, "recordings_dir", None)
+            if not d or not re.fullmatch(r"[\w.-]+\.kscope", name):
+                raise web.HTTPNotFound()
+            path = os.path.join(d, name)
+            if not os.path.isfile(path):
+                raise web.HTTPNotFound()
+            return web.FileResponse(path, headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
         app.router.add_get("/", index)
+        app.router.add_get("/recordings/{name}", recording)
         app.router.add_static("/static/", WEB, show_index=False)
         return app

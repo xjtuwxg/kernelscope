@@ -29,11 +29,13 @@ class SymbolTable:
                 continue
             str_off = sections[link][1]
             for j in range(size // entsize):
-                st_name, st_info, _o, _shndx, st_value, st_size = struct.unpack_from(
+                st_name, st_info, _o, shndx, st_value, st_size = struct.unpack_from(
                     "<IBBHQQ", data, offset + j * entsize)
                 kind = st_info & 0xF
-                if kind not in (1, 2, 0) or st_value == 0 or st_name == 0:
-                    continue  # objects, functions, untyped (asm labels)
+                if kind not in (1, 2, 0) or st_name == 0 or shndx == 0 or shndx >= 0xFF00:
+                    continue  # objects, functions, untyped (asm labels); defined, not absolute
+                if st_value == 0 and kind != 2:
+                    continue  # main is at 0 in xv6-riscv user programs; other zeros are noise
                 end = data.index(b"\0", str_off + st_name)
                 name = data[str_off + st_name:end].decode("latin-1")
                 if name.startswith(".") or name.endswith(".c") or name.endswith(".S"):

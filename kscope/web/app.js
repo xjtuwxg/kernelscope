@@ -7,6 +7,7 @@ import { initPhysMem } from "./views/physmem.js";
 import { initTimeline } from "./views/timeline.js";
 import { initCrash } from "./views/crash.js";
 import { initFs } from "./views/fs.js";
+import { initUserStack } from "./views/userstack.js";
 
 const $ = (s) => document.querySelector(s);
 
@@ -24,8 +25,10 @@ function renderState() {
     const f = S.stop.frame || {};
     const where = f.func ? `${f.func}()${f.file ? ` at ${f.file}:${f.line}` : ""}` : (f.addr || "");
     const why = { "breakpoint-hit": "breakpoint", "end-stepping-range": "step", "function-finished": "finish",
-                  "signal-received": "paused", "kernel-panic": "panic", "triple-fault": "triple fault" }[S.stop.reason] || S.stop.reason;
-    detail = `${why} · CPU ${S.stop.thread - 1} · ${where}`;
+                  "signal-received": "paused", "kernel-panic": "panic", "triple-fault": "triple fault",
+                  "entered-user-mode": "entered user mode" }[S.stop.reason] || S.stop.reason;
+    const me = S.stop.threads?.find((t) => t.id === S.stop.thread);
+    detail = `${why} · CPU ${S.stop.thread - 1}${me?.user ? " (user mode)" : ""} · ${where}`;
   }
   $("#detail").textContent = detail;
   const stopped = S.state === "stopped";
@@ -33,6 +36,9 @@ function renderState() {
     b.disabled = b.dataset.act === "pause" ? S.state !== "running" : !stopped;
   }
   $("#restart").disabled = ["building", "booting", "connecting", "disconnected"].includes(S.state);
+  const live = !S.replay;
+  $("#topbar .controls").classList.toggle("replaying", !live);
+  if (!live) detail = `${S.replay.file} · ${detail}`;
   if (S.profile) $("#profile-title").textContent = S.profile.title;
   document.title = `kscope · ${label}`;
 }
@@ -60,8 +66,88 @@ function initTopbar() {
   on("stopped", renderCpuSelect); on("snapshot", renderCpuSelect); on("cpu-selected", renderCpuSelect);
   document.addEventListener("keydown", (e) => {
     if (e.target.matches("input, select, #console")) return;
-    const map = { F5: "continue", F6: "pause", F10: "next", F11: e.shiftKey ? "finish" : "step" };
+    if (S.replay) return;
+    const map = { F5: "continue", F6: "pause", F7: "to_user", F10: "next", F11: e.shiftKey ? "finish" : "step" };
     if (map[e.key]) { e.preventDefault(); act(map[e.key]); }
+  });
+  initRecord();
+}
+
+// ================================================================ recording
+function initRecord() {
+  const b = $("#record");
+  const render = () => {
+    const r = S.recording;
+    b.classList.toggle("rec-on", !!r);
+    b.textContent = r ? "■ Stop recording" : "● Record";
+    b.disabled = !!S.replay || ["building", "booting", "connecting", "disconnected"].includes(S.state);
+  };
+  b.onclick = async () => {
+    try { await call("record", { on: !S.recording }); }
+    catch (e) { toast(e.message, true); }
+  };
+  on("recording", (m) => {
+    render();
+    if (m?.saved) {
+      const s = m.saved;
+      const t = document.getElementById("toast");
+      t.innerHTML = "";
+      t.append(`Recording saved: ${s.stops} stops, ${(s.bytes / 1e6).toFixed(1)} MB of state. `);
+      if (s.download) t.append(h("a", { href: s.download, download: s.name }, "Download " + s.name));
+      else t.append(s.path);
+      t.append(h("div", { class: "muted", style: "font-size:11px" }, "Open it anywhere with: kscope replay " + s.name));
+      t.className = "show";
+      setTimeout(() => (t.className = ""), 12000);
+    } else if (S.recording) toast("Recording: memory is saved at every stop");
+  });
+  on("state", render); on("hello", render);
+}
+
+// ================================================================ replay
+function initReplay() {
+  const bar = $("#replaybar"), slider = $("#rb-slider"), label = $("#rb-label"), mem = $("#rb-mem"), play = $("#rb-play");
+  let timer = null;
+  const seek = async (i) => { try { await call("seek", { index: i }); } catch (e) { toast(e.message, true); } };
+  const step = async (action) => {
+    const r = S.replay; if (!r) return;
+    if (action === "first") return seek(0);
+    if (action === "last") return seek(r.moments.length - 1);
+    try { await call("run", { action }); } catch (e) { toast(e.message, true); }
+  };
+  const stopPlay = () => { clearInterval(timer); timer = null; play.textContent = "▶ Play"; };
+  play.onclick = () => {
+    if (timer) return stopPlay();
+    play.textContent = "❚❚ Pause";
+    timer = setInterval(() => {
+      const r = S.replay;
+      if (!r || r.cursor >= r.moments.length - 1) return stopPlay();
+      step("forward");
+    }, 900);
+  };
+  for (const b of bar.querySelectorAll("[data-seek]")) b.onclick = () => { stopPlay(); step(b.dataset.seek); };
+  slider.oninput = () => { const m = S.replay?.moments[Number(slider.value)]; if (m) label.textContent = describe(Number(slider.value), m); };
+  slider.onchange = () => { stopPlay(); seek(Number(slider.value)); };
+  const describe = (i, m) => `${i + 1}/${S.replay.moments.length} · t=${m.t.toFixed(1)}s · ${m.label}`;
+  const render = () => {
+    const r = S.replay;
+    bar.hidden = !r;
+    document.body.classList.toggle("replay", !!r);
+    if (!r) return;
+    slider.max = r.moments.length - 1;
+    slider.value = r.cursor;
+    label.textContent = describe(r.cursor, r.moments[r.cursor]);
+    mem.textContent = r.memory?.text || "";
+    mem.className = r.memory?.available && !r.memory.fresh ? "stale" : "muted";
+    // tick marks for stops
+    const stops = r.moments.map((m, i) => [m, i]).filter(([m]) => m.kind !== "running");
+    slider.style.setProperty("--ticks", stops.length);
+  };
+  on("replay", render);
+  document.addEventListener("keydown", (e) => {
+    if (!S.replay || e.target.matches("input:not([type=range]), select, #console")) return;
+    const map = { ArrowLeft: "back", ArrowRight: "forward", PageUp: "back_stop", PageDown: "continue", Home: "first", End: "last" };
+    if (map[e.key]) { e.preventDefault(); stopPlay(); step(map[e.key]); }
+    else if (e.key === " ") { e.preventDefault(); play.onclick(); }
   });
 }
 
@@ -148,7 +234,7 @@ function initSource() {
   });
   const ff = $("#file-filter");
   on("hello", () => {
-    $("#file-list").innerHTML = S.files.map((f) => `<option value="${f}">`).join("");
+    $("#file-list").replaceChildren(...S.files.map((f) => h("option", { value: f })));
     if (!src.file) openFile(frameOfSelected()?.file || "main.c");
   });
   ff.addEventListener("change", () => { if (S.files.includes(ff.value)) { openFile(ff.value); ff.value = ""; } });
@@ -264,7 +350,7 @@ function initLens() {
     sel.append(h("option", { value: "" }, S.lensAvailable.length ? "none" : "none available"));
     for (const id of S.lensAvailable) sel.append(h("option", { value: id }, id));
     sel.value = cur;
-    sel.disabled = !S.lensAvailable.length;
+    sel.disabled = !S.lensAvailable.length || !!S.replay;
     // visible tabs
     const tabs = S.lens?.tabs;
     for (const b of document.querySelectorAll("#tabs button")) {
@@ -296,5 +382,7 @@ initPhysMem($("#tab-physmem"));
 initTimeline($("#tab-timeline"));
 initCrash($("#tab-crash"));
 initFs($("#tab-fs"));
+initUserStack($("#tab-userstack"));
 initLens();
+initReplay();
 connect();

@@ -8,6 +8,7 @@ from typing import Any
 
 from ..memview import BadAddress
 from . import pagetables as pt
+from .userstack import UserABI
 from .xv6_common import PGSIZE, Xv6Base
 
 SCAUSE = {
@@ -66,9 +67,12 @@ class Xv6RiscV(Xv6Base):
     name = "xv6-riscv"
     title = "xv6 (RISC-V)"
     kernel_subdir = "kernel"
+    user_subdir = "user"
+    user_abi = UserABI(pc="epc", sp="sp", fp="s0", pc_reg="pc", sp_reg="sp", fp_reg="s0",
+                       fp_layout="riscv")
     fmt = pt.Sv39()
     ram_base = 0x80000000
-    reg_names = ["pc", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3",
+    reg_names = ["pc", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "fp", "s0", "s1", "a0", "a1", "a2", "a3",
                  "a4", "a5", "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11",
                  "t3", "t4", "t5", "t6", "sstatus", "sepc", "scause", "stval", "satp", "stvec", "priv"]
     gdb_candidates = ["gdb-multiarch", "riscv64-unknown-elf-gdb", "riscv64-elf-gdb",
@@ -190,6 +194,36 @@ class Xv6RiscV(Xv6Base):
         if (v := val("stval")) is not None and v:
             notes["stval"] = "faulting address or instruction of the last trap"
         return notes
+
+    # ------------------------------------------------------------ user stacks
+    user_return_sites = [("userret", "sret")]
+    user_entry_reg = "sepc"
+
+    def map_return_site(self, addr, sym):
+        # trampoline.S is linked into the kernel image but runs at TRAMPOLINE
+        # (the same page is mapped at the top of every address space)
+        tramp = self.syms.by_name.get("trampoline") if self.syms else None
+        top = self.defs.get("TRAMPOLINE")
+        if tramp and top and tramp[0] <= addr < tramp[0] + PGSIZE:
+            return top + (addr - tramp[0])
+        return addr
+
+    def root_condition(self, root_pa):
+        return f"($satp & 0xfffffffffff) == 0x{root_pa >> 12:x}"
+
+    def user_mode(self, regs):
+        v = regs.get("priv")
+        try:
+            return v is not None and int(v.split()[0], 16) == 0
+        except ValueError:
+            return False
+
+    def looks_like_saved_tf(self, rec):
+        return rec.get("kernel_satp", 0) >> 60 in (0, 8)
+
+    def resume_info(self, tf):
+        return tf.get("epc"), ["The process resumes at trapframe->epc when it returns to user mode "
+                               "(userret ends with sret)."]
 
     # ------------------------------------------------------------ crashes
     def explain_trap(self, scause: int, stval: int | None, root_pa: int | None, user: bool) -> dict:

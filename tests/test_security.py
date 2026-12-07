@@ -1,5 +1,6 @@
 """Access-control tests for the web server (no QEMU needed)."""
 
+import os
 import unittest
 
 from aiohttp.test_utils import AioHTTPTestCase
@@ -61,3 +62,33 @@ class MIInjectionTest(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RecordingFileTest(unittest.TestCase):
+    """A recording comes from someone else: it must not write outside its temp dir."""
+
+    def test_paths_in_a_recording_stay_inside(self):
+        import json
+        import tempfile
+        import zipfile
+
+        from kscope.replay import ReplaySession
+        d = tempfile.mkdtemp()
+        path = os.path.join(d, "evil.kscope")
+        with zipfile.ZipFile(path, "w") as z:
+            z.writestr("meta.json", json.dumps({"format": "kscope-recording", "version": 1,
+                                                "profile": "xv6-x86_64", "src_name": "../../escaped",
+                                                "ram_size": 4096}))
+            z.writestr("messages.jsonl", json.dumps([0, {"type": "hello", "state": "running"}]) + "\n")
+            z.writestr("captures.json", "[]")
+            z.writestr("tree/../../outside.txt", "x")
+            z.writestr("tree//abs.txt", "x")
+            z.writestr("tree/kernel", "not an elf")
+        rs = ReplaySession(path)
+        try:
+            self.assertTrue(rs.profile.src.startswith(rs.tmp + os.sep), rs.profile.src)
+            self.assertFalse(os.path.exists(os.path.join(os.path.dirname(rs.tmp), "outside.txt")))
+            self.assertFalse(os.path.exists(os.path.join(os.path.dirname(rs.tmp), "escaped")))
+        finally:
+            import asyncio
+            asyncio.run(rs.shutdown())

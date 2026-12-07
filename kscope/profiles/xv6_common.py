@@ -21,6 +21,7 @@ from typing import Any
 from ..elfsyms import SymbolTable
 from ..memview import BadAddress, Layout, Obj, PhysMem, sym_obj
 from . import pagetables as pt
+from .userstack import UserABI, build_view
 from .xv6fs import Xv6FS
 
 PGSIZE = 4096
@@ -84,6 +85,8 @@ class Xv6Base:
     name = "xv6"
     title = "xv6"
     kernel_subdir = ""          # where kernel sources live, relative to the tree
+    user_subdir = ""            # where user programs (_name) and their sources live
+    user_abi: UserABI
     fmt: pt.PTFormat
     ram_base = 0
     reg_names: list[str] = []
@@ -123,10 +126,22 @@ class Xv6Base:
 
     def source_files(self) -> list[str]:
         out = []
-        for n in sorted(os.listdir(self.kdir)):
-            if n.endswith((".c", ".h", ".S")) and not n.startswith("vectors"):
-                out.append(os.path.join(self.kernel_subdir, n) if self.kernel_subdir else n)
+        dirs = [self.kernel_subdir] + ([self.user_subdir] if self.user_subdir != self.kernel_subdir else [])
+        for sub in dirs:
+            d = os.path.join(self.src, sub)
+            if not os.path.isdir(d):
+                continue
+            for n in sorted(os.listdir(d)):
+                if n.endswith((".c", ".h", ".S")) and not n.startswith("vectors"):
+                    out.append(os.path.join(sub, n) if sub else n)
         return out
+
+    def user_elf(self, name: str) -> str | None:
+        """The built user program for a process name (xv6 names binaries _name)."""
+        if not name or "/" in name or name.startswith("."):
+            return None
+        path = os.path.join(self.src, self.user_subdir, "_" + name)
+        return path if os.path.isfile(path) else None
 
     def _make_qemu_line(self, cpus: int | None) -> list[str] | None:
         """The QEMU command from the course Makefile, so local changes are respected."""
@@ -504,6 +519,71 @@ class Xv6Base:
         except Exception:
             pass
         return self.fs.memory_view(kind)
+
+    # ------------------------------------------------------------ user stacks
+    user_return_sites: list[tuple[str, str]] = []   # (symbol, instruction) that enter user mode
+    user_entry_reg: str | None = None   # register holding the user pc at that instruction, if
+                                        # gdb cannot single-step it (None: just step)
+
+    def map_return_site(self, addr: int, sym: str) -> int:
+        """Where a return-to-user instruction found at ``addr`` actually executes."""
+        return addr
+
+    def root_condition(self, root_pa: int) -> str:
+        """A gdb condition that is true while this page table is active."""
+        raise NotImplementedError
+
+    def user_mode(self, regs: dict) -> bool:
+        """Is a CPU with these registers executing user code?"""
+        return False
+
+    def looks_like_saved_tf(self, rec: dict) -> bool:
+        """Do these words (laid out as a struct trapframe) look like a saved user context?"""
+        return True
+
+    def saved_tf_resume(self, rec: dict) -> int:
+        return rec.get(self.user_abi.pc, 0)
+
+    def resume_info(self, tf: dict) -> tuple[int | None, list[str]]:
+        """Where a process with this trap frame resumes in user mode, plus notes."""
+        return tf.get(self.user_abi.pc), []
+
+    def user_stack(self, pid: int, threads: list[dict] | None = None) -> dict:
+        p = next((q for q in self.proc_objs() if q["pid"].int() == pid), None)
+        if p is None:
+            raise ValueError(f"no process with pid {pid}")
+        name = p["name"].str()
+        root = self.pgdir_root(p)
+        if root is None:
+            raise ValueError(f"pid {pid} has no page table")
+        abi = self.user_abi
+        ctx: dict[str, Any] = {"sz": p["sz"].int()}
+        tf: dict = {}
+        notes: list[str] = []
+        tfp = p[self.f_tf]
+        if tfp.int():
+            tf = tfp.deref().value()
+            pc, notes = self.resume_info(tf)
+            ctx.update({"pc": pc, "sp": tf.get(abi.sp), "fp": tf.get(abi.fp), "ra": tf.get("ra")})
+        source = "trap frame: where the process resumes when it returns to user mode"
+        current = self.current_procs()
+        for t in threads or []:
+            regs = t.get("regs") or {}
+            cpu = t.get("cpu", 0)
+            if cpu < len(current) and current[cpu] == p.va and self.user_mode(regs):
+                rv = lambda k: int(regs[k].split()[0], 16) if regs.get(k) else None
+                ctx.update({"pc": rv(abi.pc_reg), "sp": rv(abi.sp_reg),
+                            "fp": rv(abi.fp_reg) if regs.get(abi.fp_reg) else rv("fp"),
+                            "ra": rv("ra") if "ra" in regs else None})
+                source = f"CPU {cpu} registers: stopped in user mode"
+                notes = []
+                break
+        tf_layout = self.layout.struct("struct trapframe") if self.layout else None
+        view = build_view(self, pid, name, root, ctx, source, tf_layout, self.user_elf(name))
+        view["notes"] = notes + view["notes"]
+        view["tf"] = {k: v for k, v in tf.items() if isinstance(v, int)}
+        view["state"] = p["state"].enum()
+        return view
 
     # ------------------------------------------------------------ crashes
     def panic_hint(self, msg: str) -> str | None:

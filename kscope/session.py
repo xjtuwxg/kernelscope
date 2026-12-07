@@ -116,9 +116,69 @@ def _mem_size_bytes(argv: list[str]) -> int:
     return 128 << 20  # QEMU default
 
 
-class Session:
+class Queries:
+    """Read-only views computed from guest memory. Shared by live sessions and
+    by replays of a recording (both provide ``profile``, ``lens``, ``state`` and
+    ``last_stop``)."""
+
+    profile: Any
+    lens: Any
+
+    def _require(self, feature: str) -> None:
+        if self.lens and self.lens.disabled(feature):
+            raise ValueError(f"{lensmod.FEATURES[feature]} is turned off by the "
+                             f"'{self.lens.title}' lens")
+
+    def source(self, name: str) -> dict:
+        if name not in self.profile.source_files():
+            raise ValueError("not a kernel source file")
+        with open(os.path.join(self.profile.src, name), errors="replace") as f:
+            return {"file": name, "text": f.read()}
+
+    def pagetable(self, pid: int | None, cr3: int | None = None) -> dict:
+        self._require("pagetable.tree")
+        root = cr3 if cr3 is not None else self.profile.pgdir_for_pid(pid)
+        if root is None:
+            raise ValueError(f"no page table for pid {pid}")
+        return self.profile.walk(root, user_only=False)
+
+    def translate(self, pid: int | None, va: int, cr3: int | None = None) -> dict:
+        self._require("pagetable.translate")
+        root = cr3 if cr3 is not None else self.profile.pgdir_for_pid(pid)
+        if root is None:
+            raise ValueError(f"no page table for pid {pid}")
+        return self.profile.translate(root, va)
+
+    def physmap(self) -> dict:
+        pm = self.profile.physmap()
+        if self.lens and self.lens.disabled("physmem.owners"):
+            pm["owners"], pm["refs"] = {}, {}
+            pm["owners_hidden"] = True
+        return pm
+
+    def fs_disk(self) -> dict:
+        d = self.profile.fs_disk()
+        if self.lens and self.lens.disabled("fs.contents"):
+            d["owners"] = {}
+            d["contents_hidden"] = True
+        return d
+
+    def fs_inode(self, inum: int) -> dict:
+        self._require("fs.contents")
+        return self.profile.fs.inode_detail(inum)
+
+    def fs_memory(self) -> dict:
+        return self.profile.fs_memory()
+
+    def user_stack(self, pid: int) -> dict:
+        threads = (self.last_stop or {}).get("threads") if self.state == "stopped" else None
+        return self.profile.user_stack(int(pid), threads)
+
+
+class Session(Queries):
     def __init__(self, profile, cpus: int | None = None, build: bool = True,
-                 gdb: str | None = None, stop_at_start: bool = False, lens: "lensmod.Lens | None" = None):
+                 gdb: str | None = None, stop_at_start: bool = False, lens: "lensmod.Lens | None" = None,
+                 record: str | None = None):
         self.profile = profile
         self.lens = None
         self.lens_bps: set[int] = set()
@@ -130,7 +190,7 @@ class Session:
         self.gdb_path = gdb or next((p for p in map(shutil.which, profile.gdb_candidates) if p), "gdb")
         self.stop_at_start = stop_at_start
         self.state = "idle"  # idle|building|booting|running|stopped|exited|error
-        self.broadcast: Callable[[dict], Awaitable[None]] = self._noop
+        self._sink: Callable[[dict], Awaitable[None]] = self._noop
         self.tmp = tempfile.mkdtemp(prefix="kscope-")
         if os.path.isdir("/dev/shm"):
             _sweep_stale_ram("/dev/shm")
@@ -154,9 +214,31 @@ class Session:
         self._tasks: list[asyncio.Task] = []
         self._gen = 0  # incremented on every (re)start; stale callbacks check it
         self._ops_lock = asyncio.Lock()
+        self.user_faults: list[dict] = []
+        self._to_user: dict | None = None      # pending "run until this process is in user mode"
+        self._user_syms: str | None = None     # user program whose symbols gdb has loaded
+        self._return_sites: list[int] | None = None
+        self.recorder = None                   # a recorder.Recorder while recording
+        self.record_path = record              # start recording at boot (--record)
+        self._capture: asyncio.Future | None = None
 
     async def _noop(self, msg: dict) -> None:
         pass
+
+    # Every message for the UI goes through here, so a recording sees all of them.
+    @property
+    def broadcast(self) -> Callable[[dict], Awaitable[None]]:
+        return self._send
+
+    @broadcast.setter
+    def broadcast(self, fn: Callable[[dict], Awaitable[None]]) -> None:
+        self._sink = fn
+
+    async def _send(self, msg: dict) -> None:
+        rec = self.recorder
+        if rec is not None and msg.get("type") != "recording":
+            rec.on_msg(msg)
+        await self._sink(msg)
 
     # ================================================================ lifecycle
     async def start(self) -> None:
@@ -167,7 +249,11 @@ class Session:
         self._tf_seen = False
         self.last_stop = None
         self.events = []
+        self.user_faults = []
         self.console_tail = ""
+        self._to_user = None
+        self._user_syms = None
+        self._return_sites = None
         self.breakpoints.clear()
         self.internal_bps.clear()
         await self.broadcast({"type": "reset"})
@@ -194,6 +280,8 @@ class Session:
             await self.break_insert("main")
         if self.lens:
             await self._apply_lens_gdb()
+        if self.record_path and not self.recorder:
+            await self.record(True, None if self.record_path == "auto" else self.record_path)
         await self._resume("-exec-continue")
 
     async def stop(self) -> None:
@@ -226,6 +314,9 @@ class Session:
         await self.start()
 
     async def shutdown(self) -> None:
+        if self.recorder:
+            info = await self.record(False)
+            print(f"kscope: recording saved to {info['path']}")
         await self.stop()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
@@ -236,6 +327,52 @@ class Session:
     async def _console(self, text: str) -> None:
         self.console_tail = (self.console_tail + text)[-200_000:]
         await self.broadcast({"type": "console", "data": text})
+
+    # ================================================================ recording
+    @property
+    def recordings_dir(self) -> str:
+        return os.path.join(self.profile.src, ".kscope", "recordings")
+
+    async def record(self, on: bool, path: str | None = None) -> dict | None:
+        from .recorder import Recorder
+        if on:
+            if self.recorder:
+                return self.recorder.info()
+            if not self.mem:
+                raise ValueError("start the kernel first")
+            if path is None:
+                d = self.recordings_dir
+                os.makedirs(d, exist_ok=True)
+                gi = os.path.join(d, ".gitignore")
+                if not os.path.exists(gi):
+                    with open(gi, "w") as f:
+                        f.write("# kscope recordings: not part of your code\n*\n")
+                path = os.path.join(d, time.strftime("%Y%m%d-%H%M%S") + ".kscope")
+            self.recorder = await asyncio.to_thread(Recorder, path, self)
+            if self.state == "stopped":
+                self._capture = asyncio.ensure_future(
+                    asyncio.to_thread(self.recorder.capture, self, self.recorder.nmsgs - 1))
+            info = self.recorder.info()
+            await self._console(f"[kscope] recording to {path}\n")
+            await self.broadcast({"type": "recording", "recording": info})
+            return info
+        rec = self.recorder
+        if not rec:
+            return None
+        await self._capture_done()
+        self.recorder = None
+        info = await asyncio.to_thread(rec.close)
+        if os.path.dirname(os.path.abspath(info["path"])) == os.path.abspath(self.recordings_dir):
+            info["download"] = "/recordings/" + info["name"]
+        await self._console(f"[kscope] recording saved: {info['path']} ({info['stops']} stops)\n")
+        await self.broadcast({"type": "recording", "recording": None, "saved": info})
+        return info
+
+    async def refresh(self) -> None:
+        await self._push_snapshot(force=True)
+
+    async def seek(self, i: int):
+        raise ValueError("seeking needs a recording (kscope replay FILE)")
 
     # ================================================================ build
     async def _build(self) -> bool:
@@ -450,6 +587,10 @@ class Session:
             return
         if self.state != "stopped":
             return
+        await self._capture_done()
+        if action == "to_user":
+            await self.run_to_user(thread)
+            return
         cmds = {"continue": "-exec-continue", "step": "-exec-step", "next": "-exec-next",
                 "finish": "-exec-finish", "stepi": "-exec-step-instruction",
                 "nexti": "-exec-next-instruction"}
@@ -459,6 +600,96 @@ class Session:
         if thread is not None and action != "continue":
             c += f" --thread {thread}"
         await self._resume(c)
+
+    # ---------------------------------------------------------- kernel -> user
+    async def _user_return_points(self) -> list[int]:
+        """Addresses of the instructions that drop to user mode (iretq/sysretq, sret)."""
+        if self._return_sites is None:
+            sites = []
+            for sym, insn in self.profile.user_return_sites:
+                try:
+                    out = await self.gdb.console(f"x/64i {sym}")
+                except MIError:
+                    continue
+                for line in out.splitlines():
+                    m = re.match(r"\s*(?:=>\s*)?0x([0-9a-f]+)\s*<[^>]*>:\s*(\w+)", line)
+                    if m and m.group(2) == insn:
+                        sites.append(self.profile.map_return_site(int(m.group(1), 16), sym))
+                        break
+            self._return_sites = sites
+        return self._return_sites
+
+    async def run_to_user(self, thread: int | None, pid: int | None = None) -> dict:
+        """Continue until a process next returns to user mode, then step once more,
+        so the stop is at its first user instruction (in user source, if built with -g)."""
+        if self.state != "stopped" or not self.gdb:
+            raise ValueError("pause the kernel first")
+        cpu = (thread or 1) - 1
+        if pid is None:
+            cur = self.profile.current_procs()
+            addr = cur[cpu] if cpu < len(cur) else 0
+            p = self.profile.proc_by_addr(addr) if addr else None
+            if p is None:
+                raise ValueError(f"CPU {cpu} is in the scheduler, not running a process. Pick a "
+                                 f"process in the User Stack tab instead.")
+            pid = p["pid"].int()
+        root = self.profile.pgdir_for_pid(pid)
+        if root is None:
+            raise ValueError(f"no page table for pid {pid}")
+        sites = await self._user_return_points()
+        if not sites:
+            raise ValueError("could not find the kernel's return-to-user instructions")
+        cond = self.profile.root_condition(root).replace('"', '\\"')
+        nums = []
+        try:
+            for a in sites:
+                rec = await self.gdb.cmd(f'-break-insert -c "{cond}" *0x{a:x}')
+                nums.append(int(rec["results"]["bkpt"]["number"]))
+        except MIError:
+            for n in nums:
+                await self.gdb.cmd(f"-break-delete {n}")
+            raise
+        self._to_user = {"bps": nums, "pid": pid, "cond": cond}
+        await self._console(f"[kscope] running until pid {pid} returns to user mode\n")
+        await self._resume("-exec-continue")
+        return {"pid": pid}
+
+    async def _clear_to_user(self) -> None:
+        tu, self._to_user = self._to_user, None
+        for n in (tu or {}).get("bps", []):
+            try:
+                await self.gdb.cmd(f"-break-delete {n}")
+            except MIError:
+                pass
+
+    async def _load_user_symbols(self, thread: dict) -> bool:
+        """Let gdb show user source: load the symbols of the program running on this CPU.
+        Only one program at a time (they all live at the same addresses)."""
+        cur = self.profile.current_procs()
+        cpu = thread["cpu"]
+        p = self.profile.proc_by_addr(cur[cpu]) if cpu < len(cur) and cur[cpu] else None
+        path = self.profile.user_elf(p["name"].str()) if p is not None else None
+        if not path or path == self._user_syms:
+            return False
+        try:
+            q = lambda f: '"' + f.replace("\\", "\\\\").replace('"', '\\"') + '"'
+            if self._user_syms:
+                await self.gdb.console(f"remove-symbol-file {q(self._user_syms)}")
+            self._user_syms = None
+            await self.gdb.console(f"add-symbol-file {q(path)}")
+            self._user_syms = path
+            return True
+        except MIError as e:
+            await self._console(f"[kscope] could not load symbols of {path}: {e}\n")
+            return False
+
+    async def _capture_done(self) -> None:
+        if self._capture is not None:
+            try:
+                await self._capture
+            except Exception as e:
+                await self._console(f"[kscope] recording: {e}\n")
+            self._capture = None
 
     async def _interrupt(self) -> None:
         """Stop the target. gdb can drop an interrupt that arrives while it is
@@ -518,11 +749,6 @@ class Session:
     TRACE_GROUPS = ("syscalls", "switches", "traps")
 
     # ---------------------------------------------------------- lenses
-    def _require(self, feature: str) -> None:
-        if self.lens and self.lens.disabled(feature):
-            raise ValueError(f"{lensmod.FEATURES[feature]} is turned off by the "
-                             f"'{self.lens.title}' lens")
-
     def _adopt_lens(self, lens: "lensmod.Lens | None") -> None:
         self.lens = lens
         self.profile.extra_hints = [(h["match"], h["text"]) for h in (lens.hints if lens else [])]
@@ -617,12 +843,43 @@ class Session:
         return f
 
     async def _handle_stop(self, res: dict, gen: int) -> None:
-        await self._set_state("stopped")
         thread = int(res.get("thread-id", 1) or 1)
+        bkpt = res.get("bkptno")
+        entered_user, self._stepping_to_user = getattr(self, "_stepping_to_user", False), False
+        if self._to_user:
+            tu = self._to_user
+            if bkpt and int(bkpt) in tu["bps"] and not tu.get("landing"):
+                # at iretq/sysretq/sret of the right process: one more instruction
+                await self._clear_to_user()
+                self._stopped_evt.clear()
+                reg = self.profile.user_entry_reg
+                if reg is None:
+                    self._stepping_to_user = True
+                    await self.gdb.cmd(f"-exec-step-instruction --thread {thread}")
+                    return
+                # gdb single-steps RISC-V in software and cannot follow sret, so
+                # stop at the user pc it will jump to (sepc) instead
+                try:
+                    v = (await self.gdb.cmd(f'-data-evaluate-expression --thread {thread} "${reg}"'))
+                    target = int(v["results"]["value"].split()[0], 0)
+                    rec = await self.gdb.cmd(f'-break-insert -c "{tu["cond"]}" *0x{target:x}')
+                    self._to_user = {**tu, "bps": [int(rec["results"]["bkpt"]["number"])], "landing": True}
+                    await self.gdb.cmd("-exec-continue")
+                    return
+                except (MIError, ValueError, IndexError):
+                    pass  # fall through and report this stop
+            else:
+                entered_user = bool(bkpt and int(bkpt) in tu["bps"])
+                await self._clear_to_user()
+        await self._set_state("stopped")
         stop = {"reason": res.get("reason", "?"), "thread": thread,
                 "frame": self._norm_frame(res.get("frame", {})), "bkptno": res.get("bkptno")}
         try:
             stop["threads"] = await self._threads_detail()
+            me = next((t for t in stop["threads"] if t["id"] == thread), None)
+            if me and self.profile.user_mode(me["regs"]) and await self._load_user_symbols(me):
+                stop["threads"] = await self._threads_detail()  # again, now with user symbols
+                stop["frame"] = next((t["frame"] for t in stop["threads"] if t["id"] == thread), stop["frame"])
         except MIError as e:
             stop["threads"] = []
             stop["error"] = str(e)
@@ -633,10 +890,13 @@ class Session:
         for t in stop["threads"]:
             t["pt_root"] = self.profile.pt_root_from_regs(t["regs"])
             t["reg_notes"] = self.profile.reg_notes(t["regs"], procs)
+            t["user"] = self.profile.user_mode(t["regs"])
         stop["watch"] = await self._eval_watches(thread)
         bk = int(stop["bkptno"]) if stop.get("bkptno") else None
         if bk is not None and bk < 0:  # an internal trace point stopped for a pause request
             stop["reason"] = "signal-received"
+        if entered_user:
+            stop["reason"] = "entered-user-mode"
         if self.profile.has_triple_fault and self._triple_fault_logged():
             stop["reason"] = "triple-fault"
             self.crash = self._triple_fault_report(stop.get("threads"), thread - 1)
@@ -647,6 +907,9 @@ class Session:
             await self.broadcast({"type": "crash", "crash": self.crash})
         self.last_stop = stop
         await self.broadcast({"type": "stopped", "stop": stop})
+        if self.recorder:
+            self._capture = asyncio.ensure_future(
+                asyncio.to_thread(self.recorder.capture, self, self.recorder.nmsgs - 1))
 
     async def _threads_detail(self) -> list[dict]:
         g = self.gdb
@@ -756,6 +1019,7 @@ class Session:
             pass
         fault["source"] = _asm_context(self.profile.src, fault.get("name") or "", fault["pc"])
         fault["time"] = time.time()
+        self.user_faults = ([fault] + self.user_faults)[:20]
         await self.broadcast({"type": "user-fault", "fault": fault})
 
     # ================================================================ polling
@@ -807,48 +1071,6 @@ class Session:
                 self.events = (self.events + batch)[-20000:]
                 await self.broadcast({"type": "events", "events": batch})
 
-    # ================================================================ queries
-    def source(self, name: str) -> dict:
-        if name not in self.profile.source_files():
-            raise ValueError("not a kernel source file")
-        with open(os.path.join(self.profile.src, name), errors="replace") as f:
-            return {"file": name, "text": f.read()}
-
-    def pagetable(self, pid: int | None, cr3: int | None = None) -> dict:
-        self._require("pagetable.tree")
-        root = cr3 if cr3 is not None else self.profile.pgdir_for_pid(pid)
-        if root is None:
-            raise ValueError(f"no page table for pid {pid}")
-        return self.profile.walk(root, user_only=False)
-
-    def translate(self, pid: int | None, va: int, cr3: int | None = None) -> dict:
-        self._require("pagetable.translate")
-        root = cr3 if cr3 is not None else self.profile.pgdir_for_pid(pid)
-        if root is None:
-            raise ValueError(f"no page table for pid {pid}")
-        return self.profile.translate(root, va)
-
-    def physmap(self) -> dict:
-        pm = self.profile.physmap()
-        if self.lens and self.lens.disabled("physmem.owners"):
-            pm["owners"], pm["refs"] = {}, {}
-            pm["owners_hidden"] = True
-        return pm
-
-    def fs_disk(self) -> dict:
-        d = self.profile.fs_disk()
-        if self.lens and self.lens.disabled("fs.contents"):
-            d["owners"] = {}
-            d["contents_hidden"] = True
-        return d
-
-    def fs_inode(self, inum: int) -> dict:
-        self._require("fs.contents")
-        return self.profile.fs.inode_detail(inum)
-
-    def fs_memory(self) -> dict:
-        return self.profile.fs_memory()
-
     async def _gdb_eval(self, expr: str, thread: int | None, frame: int | None) -> str:
         """Evaluate a gdb expression. If it uses a per-CPU (__thread) variable gdb
         cannot see, such as xv6-x86_64's `proc`, retry with $myproc()/$mycpu()."""
@@ -890,6 +1112,8 @@ class Session:
             "stop": self.last_stop,
             "snapshot": self.last_snapshot,
             "crash": self.crash,
+            "user_faults": self.user_faults,
+            "recording": self.recorder.info() if self.recorder else None,
             "events": self.events[-5000:],
             "breakpoints": list(self.breakpoints.values()),
             "trace": sorted(self.trace_groups),

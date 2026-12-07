@@ -60,7 +60,8 @@ def _can_open_browser() -> bool:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="kscope",
-        description="Visualize and debug a teaching kernel (xv6) running in QEMU, in your browser.")
+        description="Visualize and debug a teaching kernel (xv6) running in QEMU, in your browser.",
+        epilog="To open a recording: kscope replay FILE.kscope (needs no QEMU, gdb or kernel tree).")
     ap.add_argument("target", nargs="?", default=".",
                     help="kernel source directory (default: current directory). "
                          "You may prefix a profile name, e.g. 'kscope xv6 path/'")
@@ -81,10 +82,22 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--gdb", help="gdb binary to use (default: depends on the kernel's architecture)")
     ap.add_argument("--lens", help="assignment lens: a name from .kscope/lenses/ or a path to a "
                                    ".toml/.json file")
+    ap.add_argument("--record", nargs="?", const="auto", metavar="FILE",
+                    help="record the session from boot (default file: .kscope/recordings/<time>.kscope)")
     ap.add_argument("--version", action="version", version=f"kscope {__version__}")
     args = ap.parse_args(argv)
 
     target, src = args.target, args.dir
+    replay_file = None
+    if target == "replay":
+        if not src:
+            print("kscope: usage: kscope replay FILE.kscope", file=sys.stderr)
+            return 2
+        replay_file = src
+    elif target.endswith(".kscope") and src is None and os.path.isfile(target):
+        replay_file = target
+    if replay_file:
+        return _serve_replay(os.path.abspath(replay_file), args)
     profile_name = args.profile
     if src is None:
         if target in PROFILES or target in ("xv6", "xv6-riscv", "riscv"):
@@ -104,9 +117,6 @@ def main(argv: list[str] | None = None) -> int:
               f"(supported: {', '.join(sorted(PROFILES))})", file=sys.stderr)
         return 2
 
-    from aiohttp import web
-
-    from .server import Server
     from .session import Session
 
     missing = _check_tools(prof_cls, args.gdb)
@@ -122,8 +132,31 @@ def main(argv: list[str] | None = None) -> int:
         except LensError as e:
             print(f"kscope: {e}", file=sys.stderr)
             return 2
+    record = args.record
+    if record and record != "auto":
+        record = os.path.abspath(record)
     session = Session(profile, cpus=args.cpus, build=not args.no_build, gdb=args.gdb,
-                      stop_at_start=args.stop_at_main, lens=lens)
+                      stop_at_start=args.stop_at_main, lens=lens, record=record)
+    return _serve(session, args, f"{profile.title} at {src}")
+
+
+def _serve_replay(path: str, args) -> int:
+    from .recorder import RecordingError
+    from .replay import ReplaySession
+    try:
+        session = ReplaySession(path)
+    except (RecordingError, OSError) as e:
+        print(f"kscope: {e}", file=sys.stderr)
+        return 2
+    m = session.rec.meta
+    return _serve(session, args, f"replaying {os.path.basename(path)} ({m.get('title')}, "
+                                 f"{m.get('stops', 0)} stops, recorded {m.get('created')})")
+
+
+def _serve(session, args, what: str) -> int:
+    from aiohttp import web
+
+    from .server import Server
     server = Server(session, token=args.token)
     ts_ip, ts_dns = _tailscale_info() if args.tailscale else (None, None)
     if args.tailscale and not ts_ip:
@@ -154,7 +187,7 @@ def main(argv: list[str] | None = None) -> int:
         server.port = port
         q = f"?token={server.token}"
         local = f"http://localhost:{port}/{q}"
-        print(f"kscope {__version__}: {profile.title} at {src}")
+        print(f"kscope {__version__}: {what}")
         if ts_ip:
             print(f"  open on any device in your tailnet:  http://{ts_dns or ts_ip}:{port}/{q}")
             if ts_dns:

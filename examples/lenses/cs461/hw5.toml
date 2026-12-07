@@ -2,15 +2,21 @@ title = "HW5: signals"
 profile = "xv6-x86_64"
 description = """
 To run a user-space handler, the kernel rewrites the trap frame so that returning to user
-mode lands in the handler, and saves the old frame on the user stack for `sigret`.
-Fields you add to struct proc (alarm time, handlers) appear as extra columns in the process table."""
-tabs = ["overview", "cpu", "pagetable", "timeline", "crash"]
+mode lands in the handler, and saves the old context on the user stack for `sigret`.
+The **User Stack** tab shows that stack word by word and finds saved copies of
+`struct trapframe` by their contents. Fields you add to struct proc (alarm time,
+handlers) appear as extra columns in the process table.
+
+On the system-call path xv6-x86_64 returns with `sysretq`, which jumps to `%rcx`
+(`tf->rcx`), not `tf->rip`. The User Stack tab tells you which one applies."""
+tabs = ["overview", "cpu", "userstack", "pagetable", "timeline", "crash"]
 default_tab = "overview"
-trace = ["syscalls", "traps"]
-watch = ["proc->tf->rip", "proc->tf->rsp"]
+trace = ["syscalls"]
+watch = ["proc->tf->rip", "proc->tf->rcx", "proc->tf->rsp"]
 checklist = [
-  "Break where you deliver a signal; compare `tf->rip` before and after you redirect it.",
-  "Translate the saved user stack address in Page Tables: it must be mapped and writable.",
-  "After `sigret`, the Watch box should show the original rip and rsp again.",
+  "Break where you deliver a signal. In **User Stack**, find the saved trap frame and check that its rip and rsp are the interrupted ones.",
+  "Is the handler's return address (the word at sp) code that calls `sigret`? Where does that code live?",
+  "Press **→ User** (F7): you stop at the handler's first line. Step through it with Next.",
+  "Step on until `sigret`; after it returns, **→ User** should land back at the interrupted instruction.",
   "Press Ctrl-C in the console and follow SIGINT from the console driver to the process.",
 ]

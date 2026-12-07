@@ -1,0 +1,18 @@
+title = "Lab: traps (backtrace, alarm)"
+profile = "xv6-riscv"
+description = """
+`backtrace()` walks the kernel stack with the frame pointer: the return address is at
+`fp-8` and the caller's frame pointer at `fp-16`. The **User Stack** tab shows the same
+layout for user stacks, so you can check your understanding on a running program.
+
+For `sigalarm`, the kernel saves the user registers, sets `trapframe->epc` to the handler,
+and `sigreturn` restores them. Watch `epc` change at each step."""
+tabs = ["overview", "cpu", "userstack", "timeline", "crash"]
+default_tab = "userstack"
+watch = ["myproc()->trapframe->epc", "myproc()->trapframe->sp", "myproc()->trapframe->ra"]
+checklist = [
+  "Run `bttest` and break in `sys_sleep`. In **CPU & Stack**, compare gdb's backtrace with what your backtrace() prints.",
+  "Run `alarmtest`. Break where you redirect epc to the handler; what does the User Stack tab say the process will resume at?",
+  "Press **→ User** (F7) to stop at the handler's first instruction, then step through it.",
+  "After `sigreturn`, **→ User** should land exactly where the program was interrupted. Check a0 too: sigreturn's return value must not clobber it.",
+]

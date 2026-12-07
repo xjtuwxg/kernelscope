@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>kscope</title>
 <link rel="stylesheet" href="/static/style.css">
+<link rel="icon" href="data:,">
 </head>
 <body>
 <header id="topbar">
@@ -18,15 +19,30 @@
     <button data-act="next" title="Step over (F10)">Next</button>
     <button data-act="finish" title="Step out (Shift+F11)">Finish</button>
     <button data-act="stepi" title="One instruction">Stepi</button>
+    <button data-act="to_user" title="Run until the process on this CPU returns to user mode, and stop at its first user instruction (F7)">→ User</button>
     <span class="sep"></span>
     <label class="cpu-pick">CPU <select id="cpu-select"></select></label>
     <span class="sep"></span>
     <button id="restart" title="Rebuild and reboot">⟲ Rebuild &amp; reboot</button>
+    <button id="record" title="Record this session to a file: console, every stop, and memory at each stop. Open it later with: kscope replay FILE">● Record</button>
     <span class="sep"></span>
     <label class="cpu-pick" title="Assignment lens: presets from .kscope/lenses/">Lens <select id="lens-select"></select></label>
   </div>
   <div id="detail" class="muted"></div>
 </header>
+<div id="replaybar" hidden>
+  <span class="rb-title">◉ Replay</span>
+  <button data-seek="first" title="First moment (Home)">|◀</button>
+  <button data-seek="back_stop" title="Previous stop (PageUp)">◀◀</button>
+  <button data-seek="back" title="Previous moment (←)">◀</button>
+  <button id="rb-play" title="Play / pause (Space)">▶ Play</button>
+  <button data-seek="forward" title="Next moment (→)">▶</button>
+  <button data-seek="continue" title="Next stop (PageDown)">▶▶</button>
+  <button data-seek="last" title="Last moment (End)">▶|</button>
+  <input id="rb-slider" type="range" min="0" max="0" value="0">
+  <span id="rb-label" class="mono"></span>
+  <span id="rb-mem" class="muted"></span>
+</div>
 
 <main id="layout">
   <section id="left">
@@ -54,6 +70,7 @@
     <nav id="tabs">
       <button data-tab="overview" class="active">Overview</button>
       <button data-tab="cpu">CPU &amp; Stack</button>
+      <button data-tab="userstack">User Stack</button>
       <button data-tab="pagetable">Page Tables</button>
       <button data-tab="physmem">Physical Memory</button>
       <button data-tab="fs">File System</button>
@@ -62,6 +79,7 @@
     </nav>
     <div id="tab-overview" class="tab active"></div>
     <div id="tab-cpu" class="tab"></div>
+    <div id="tab-userstack" class="tab"></div>
     <div id="tab-pagetable" class="tab"></div>
     <div id="tab-physmem" class="tab"></div>
     <div id="tab-fs" class="tab"></div>

@@ -8,6 +8,7 @@ from typing import Any
 
 from ..memview import BadAddress
 from . import pagetables as pt
+from .userstack import UserABI
 from .xv6_common import PGSIZE, Xv6Base
 
 TRAP_NAMES = {
@@ -91,6 +92,8 @@ class Xv6X86_64(Xv6Base):
     proc_array = ("ptable", "proc")
     panic_hints = PANIC_HINTS
     has_triple_fault = True
+    user_abi = UserABI(pc="rip", sp="rsp", fp="rbp", pc_reg="rip", sp_reg="rsp", fp_reg="rbp",
+                       fp_layout="x86")
     base_symbols = Xv6Base.base_symbols + ["ncpu", "kpgdir", "kpml4", "kpdpt", "idt", "tickslock"]
 
     def __init__(self, src: str):
@@ -197,6 +200,36 @@ class Xv6X86_64(Xv6Base):
         if (v := val("cr2")) is not None and v:
             notes["cr2"] = "last page-fault address"
         return notes
+
+    # ------------------------------------------------------------ user stacks
+    user_return_sites = [("trapret", "iretq"), ("syscall_trapret", "sysretq")]
+
+    def root_condition(self, root_pa):
+        return f"($cr3 & 0xffffffffff000) == 0x{root_pa:x}"
+
+    def user_mode(self, regs):
+        try:
+            return int(regs["cs"], 16) & 3 == 3
+        except (KeyError, ValueError):
+            return False
+
+    def looks_like_saved_tf(self, rec):
+        fl = rec.get("rflags", 0)
+        return bool(fl & 2) and fl < (1 << 22) and rec.get("trapno", 0) < 256 and rec.get("err", 0) < (1 << 32)
+
+    def resume_info(self, tf):
+        # syscall_entry pushes 0 for cs: such a frame goes back with sysretq,
+        # which loads rip from %rcx and rflags from %r11; tf->rip is ignored
+        if tf.get("cs", 0) & 3 != 3 and "rcx" in tf:
+            rip, rcx = tf.get("rip"), tf["rcx"]
+            notes = [f"This process is in a system call. It returns with sysretq, which jumps to "
+                     f"%rcx = tf->rcx (0x{rcx:x}) and loads rflags from tf->r11; tf->rip is not used."]
+            if rip != rcx:
+                notes.append(f"tf->rip (0x{rip:x}) and tf->rcx (0x{rcx:x}) differ: the process will "
+                             f"resume at tf->rcx. To redirect it (e.g. into a signal handler), set rcx.")
+            return rcx, notes
+        return tf.get("rip"), ["This process entered the kernel through an interrupt or exception; "
+                               "it returns with iretq to tf->rip and tf->rsp."]
 
     # ------------------------------------------------------------ crashes
     def explain_trap(self, trapno: int, err: int | None, cr2: int | None, root_pa: int | None) -> dict:

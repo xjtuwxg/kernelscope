@@ -103,6 +103,49 @@ class _Boot:
                 s.pagetable(procs["sh"]["pid"])
             await s.set_lens(None)
             self.assertIn("entries", s.pagetable(procs["sh"]["pid"]))
+
+            # record from here on
+            rec_path = os.path.join(lens_dir, "t.kscope")
+            await s.record(True, rec_path)
+            await s._capture_done()
+
+            # the user stack of sh, read through its page table
+            sh = procs["sh"]["pid"]
+            us = s.user_stack(sh)
+            self.assertNotIn("error", us)
+            self.assertTrue(us["elf"], "sh's symbols should be found")
+            self.assertNotEqual(us["pc_sym"], hex(us["pc"]), "resume point should have a symbol")
+            self.assertTrue(any(w["tags"] for w in us["words"]))
+
+            # run until sh is back in user mode (it is blocked reading the console)
+            await s.run_to_user(None, sh)
+            await asyncio.sleep(0.5)
+            await s.console_input("\n")
+            self.assertTrue(await _until(lambda: s.state == "stopped"
+                                         and s.last_stop["reason"] == "entered-user-mode", 20),
+                            (s.state, s.last_stop and s.last_stop["reason"]))
+            me = next(t for t in s.last_stop["threads"] if t["id"] == s.last_stop["thread"])
+            self.assertTrue(me["user"])
+            self.assertTrue(s.last_stop["frame"].get("func"), "user symbols should be loaded")
+            self.assertEqual(s.user_stack(sh)["ctx_source"].split(":")[1].strip(), "stopped in user mode")
+
+            # stop recording and replay it
+            info = await s.record(False)
+            self.assertGreaterEqual(info["stops"], 2)
+            from kscope.replay import ReplaySession
+            rs = ReplaySession(rec_path)
+            try:
+                stops = [i for i, m in enumerate(rs.moments) if m["kind"] == "stop"]
+                self.assertGreaterEqual(len(stops), 2)
+                await rs.seek(stops[0])
+                self.assertTrue(rs.memory_status()["fresh"])
+                self.assertGreater(rs.physmap()["counts"]["user"], 0)
+                self.assertNotIn("error", rs.user_stack(sh))
+                self.assertEqual(rs.fs_disk()["problems"], [])
+                with self.assertRaises(ValueError):
+                    await rs.evaluate("ticks", None, None)
+            finally:
+                await rs.shutdown()
         finally:
             shutil.rmtree(lens_dir, ignore_errors=True)
             await s.shutdown()

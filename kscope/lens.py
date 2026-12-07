@@ -29,7 +29,7 @@ import os
 import re
 from dataclasses import asdict, dataclass, field
 
-TABS = ["overview", "cpu", "pagetable", "physmem", "fs", "timeline", "crash"]
+TABS = ["overview", "cpu", "userstack", "pagetable", "physmem", "fs", "timeline", "crash"]
 FEATURES = {
     "pagetable.tree": "the page-table tree view",
     "pagetable.translate": "the VA -> PA translator",
