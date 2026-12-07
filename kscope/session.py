@@ -437,7 +437,8 @@ class Session:
     # ---------------------------------------------------------- breakpoints
     async def break_insert(self, location: str) -> dict:
         async def go():
-            rec = await self.gdb.cmd(f"-break-insert {location}")
+            esc = location.replace("\\", "\\\\").replace('"', '\\"')
+            rec = await self.gdb.cmd(f'-break-insert "{esc}"')
             b = rec["results"]["bkpt"]
             bp = {"number": int(b["number"]), "location": location, "file": b.get("file"),
                   "line": int(b["line"]) if b.get("line") else None, "func": b.get("func"),
@@ -455,7 +456,11 @@ class Session:
         await self._with_stopped(go)
         await self.broadcast({"type": "breakpoints", "list": list(self.breakpoints.values())})
 
+    TRACE_GROUPS = ("syscalls", "switches", "traps")
+
     async def set_trace(self, group: str, on: bool) -> list[str]:
+        if group not in self.TRACE_GROUPS:
+            raise ValueError(f"unknown trace group {group!r}")
         async def go():
             out = await self.gdb.console(f"kscope-trace {group} {'on' if on else 'off'}")
             return out
@@ -697,6 +702,8 @@ class Session:
             return r["results"]["value"]
         if self.state != "stopped":
             raise ValueError("pause the kernel to evaluate expressions")
+        if re.search(r"\$_shell\b", expr):
+            raise ValueError("expressions may not run host commands")
         return await go()
 
     def hello(self) -> dict:

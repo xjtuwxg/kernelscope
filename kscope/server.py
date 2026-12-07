@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import os
+import secrets
 import traceback
+from urllib.parse import urlsplit
 
 from aiohttp import WSMsgType, web
 
@@ -34,11 +37,57 @@ def dumps(o) -> str:
     return json.dumps(_js(o), default=str)
 
 
+UNAUTHORIZED = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>kscope</title></head>
+<body style="font: 15px system-ui, sans-serif; max-width: 40em; margin: 4em auto; line-height: 1.5">
+<h2>kscope: access token required</h2>
+<p>Open the full link that <code>kscope</code> printed in its terminal. It ends in
+<code>?token=&hellip;</code>.</p>
+<p>The token protects you: the kscope page can control a debugger, so anyone who could
+open it could run commands as you.</p></body></html>"""
+
+
 class Server:
-    def __init__(self, session: Session):
+    def __init__(self, session: Session, token: str | None = None, port: int = 8461):
         self.session = session
         self.clients: set[web.WebSocketResponse] = set()
+        self.token = token or secrets.token_urlsafe(24)
+        self.port = port
         session.broadcast = self.broadcast
+
+    # ------------------------------------------------------------ auth
+    @property
+    def cookie_name(self) -> str:
+        # cookies are per host, not per port: keep instances on one machine apart
+        return f"kscope_token_{self.port}"
+
+    def _token_ok(self, value: str | None) -> bool:
+        return bool(value) and hmac.compare_digest(value, self.token)
+
+    def _authorized(self, request: web.Request) -> bool:
+        return self._token_ok(request.cookies.get(self.cookie_name)) or \
+            self._token_ok(request.query.get("token"))
+
+    @staticmethod
+    def _same_origin(request: web.Request) -> bool:
+        """Reject WebSockets opened by other web sites (cross-site WebSocket hijacking)."""
+        origin = request.headers.get("Origin")
+        if origin is None:
+            return True  # not a browser
+        return urlsplit(origin).netloc == request.host
+
+    @web.middleware
+    async def _auth_mw(self, request: web.Request, handler):
+        if not self._authorized(request):
+            if request.path == "/ws":
+                raise web.HTTPForbidden(text="kscope: missing or wrong token")
+            return web.Response(status=401, text=UNAUTHORIZED, content_type="text/html")
+        resp = await handler(request)
+        if self._token_ok(request.query.get("token")) and request.path == "/":
+            # remember the token in a cookie, then drop it from the address bar
+            resp = web.Response(status=302, headers={"Location": "/"})
+            resp.set_cookie(self.cookie_name, self.token, httponly=True, samesite="Strict",
+                            max_age=30 * 24 * 3600)
+        return resp
 
     async def broadcast(self, msg: dict) -> None:
         if not self.clients:
@@ -54,6 +103,8 @@ class Server:
             self.clients.discard(ws)
 
     async def ws_handler(self, request: web.Request) -> web.WebSocketResponse:
+        if not self._same_origin(request):
+            raise web.HTTPForbidden(text="kscope: cross-origin WebSocket refused")
         ws = web.WebSocketResponse(heartbeat=20, max_msg_size=64 * 1024 * 1024)
         await ws.prepare(request)
         self.clients.add(ws)
@@ -121,7 +172,7 @@ class Server:
             pass
 
     def app(self) -> web.Application:
-        app = web.Application()
+        app = web.Application(middlewares=[self._auth_mw])
         app.router.add_get("/ws", self.ws_handler)
 
         async def index(_req):

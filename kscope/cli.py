@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import getpass
+import json
 import os
 import shutil
 import signal
+import socket
+import subprocess
 import sys
 import webbrowser
 
@@ -25,6 +29,33 @@ def _check_tools(gdb: str | None) -> list[str]:
     return missing
 
 
+def _tailscale_info() -> tuple[str | None, str | None]:
+    """(IPv4 address, MagicDNS name) of this machine on the tailnet, if any."""
+    if not shutil.which("tailscale"):
+        return None, None
+    try:
+        ip = subprocess.run(["tailscale", "ip", "-4"], capture_output=True, text=True, timeout=5).stdout.split()
+        st = json.loads(subprocess.run(["tailscale", "status", "--json"], capture_output=True,
+                                       text=True, timeout=5).stdout or "{}")
+        dns = (st.get("Self") or {}).get("DNSName", "").rstrip(".") or None
+        return (ip[0] if ip else None), dns
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None, None
+
+
+def _over_ssh() -> bool:
+    return bool(os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_CLIENT"))
+
+
+def _can_open_browser() -> bool:
+    if _over_ssh():
+        return False
+    if sys.platform.startswith("linux"):
+        # on a headless box webbrowser.open() may start a text browser in this terminal
+        return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    return True
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="kscope",
@@ -37,6 +68,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--port", type=int, default=None, help="web UI port (default: 8461, or the next free one)")
     ap.add_argument("--host", default="127.0.0.1",
                     help="bind address (default 127.0.0.1; use 0.0.0.0 inside Docker)")
+    ap.add_argument("--tailscale", action="store_true",
+                    help="also listen on this machine's Tailscale address, so any device on "
+                         "your tailnet can open kscope")
+    ap.add_argument("--token", default=os.environ.get("KSCOPE_TOKEN"),
+                    help="access token (default: random each run; or set KSCOPE_TOKEN)")
     ap.add_argument("--cpus", type=int, help="number of CPUs (default: the Makefile's)")
     ap.add_argument("--no-build", action="store_true", help="do not run make first")
     ap.add_argument("--no-browser", action="store_true", help="do not open a browser")
@@ -75,29 +111,56 @@ def main(argv: list[str] | None = None) -> int:
     profile = prof_cls(src)
     session = Session(profile, cpus=args.cpus, build=not args.no_build, gdb=args.gdb,
                       stop_at_start=args.stop_at_main)
-    server = Server(session)
+    server = Server(session, token=args.token)
+    ts_ip, ts_dns = _tailscale_info() if args.tailscale else (None, None)
+    if args.tailscale and not ts_ip:
+        print("kscope: --tailscale: no Tailscale address found (is tailscale up?)", file=sys.stderr)
+        return 2
+    hosts = [args.host] + ([ts_ip] if ts_ip and args.host not in ("0.0.0.0", ts_ip) else [])
 
     async def run() -> None:
         runner = web.AppRunner(server.app())
         await runner.setup()
         ports = [args.port] if args.port else list(range(8461, 8481))
         for port in ports:
+            sites = []
             try:
-                site = web.TCPSite(runner, args.host, port)
-                await site.start()
+                for host in hosts:
+                    site = web.TCPSite(runner, host, port)
+                    await site.start()
+                    sites.append(site)
                 break
             except OSError:
+                for site in sites:
+                    await site.stop()
                 if port == ports[-1]:
                     print(f"kscope: port {port} is in use (is another kscope running?). "
                           f"Try --port N.", file=sys.stderr)
                     await runner.cleanup()
                     return
-        url = f"http://{'localhost' if args.host in ('127.0.0.1', '0.0.0.0') else args.host}:{port}/"
+        server.port = port
+        q = f"?token={server.token}"
+        local = f"http://localhost:{port}/{q}"
         print(f"kscope {__version__}: {profile.title} at {src}")
-        print(f"  open {url}   (Ctrl-C to quit)")
-        if not args.no_browser:
+        if ts_ip:
+            print(f"  open on any device in your tailnet:  http://{ts_dns or ts_ip}:{port}/{q}")
+            if ts_dns:
+                print(f"                               or:  http://{ts_ip}:{port}/{q}")
+        if args.host not in ("127.0.0.1", "localhost", "::1"):
+            print(f"  listening on {args.host}:{port}; only the token protects it")
+        if _over_ssh():
+            host = socket.gethostname()
+            print("  You are logged in over SSH. On your own computer, run:")
+            print(f"      ssh -N -L {port}:localhost:{port} {getpass.getuser()}@{host}")
+            print(f"  and then open {local}")
+            if not ts_ip and shutil.which("tailscale"):
+                print("  (or restart with --tailscale to skip the tunnel)")
+        else:
+            print(f"  open {local}")
+        print("  Ctrl-C to quit")
+        if not args.no_browser and _can_open_browser():
             try:
-                webbrowser.open(url)
+                webbrowser.open(local)
             except Exception:
                 pass
         stop = asyncio.Event()

@@ -214,6 +214,9 @@ class GdbMI:
         """Send an MI command; return the result record. Raises MIError on ^error."""
         if not self.proc or self.proc.returncode is not None:
             raise MIError("gdb is not running")
+        if "\n" in command or "\r" in command:
+            # one MI command per line: a newline would smuggle in a second command
+            raise MIError("command may not contain line breaks")
         self._token += 1
         tok = self._token
         fut: asyncio.Future = asyncio.get_running_loop().create_future()

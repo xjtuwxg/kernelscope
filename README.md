@@ -7,7 +7,7 @@ explains panics, page faults and triple faults.
 
 ```
 cd xv6-public
-kscope            # builds, boots, opens http://localhost:8461
+kscope            # builds, boots, prints http://localhost:8461/?token=...
 ```
 
 Students don't need to know gdb to use it. Underneath it is plain gdb + QEMU, so
@@ -48,9 +48,32 @@ Everything (QEMU, toolchain, gdb, kscope) is in the image:
 ```
 docker build -t kscope .
 cd xv6-public
-docker run --rm -it -p 8461:8461 -v "$PWD":/xv6 --user "$(id -u):$(id -g)" kscope
-# open http://localhost:8461
+docker run --rm -it -p 127.0.0.1:8461:8461 -v "$PWD":/xv6 --user "$(id -u):$(id -g)" kscope
+# open the http://localhost:8461/?token=... link it prints
 ```
+
+### On a remote machine (SSH or Tailscale)
+
+Run kscope where xv6 lives (a lab server, for example) and use the browser on your own
+computer. Two ways:
+
+**SSH tunnel** (works everywhere). kscope notices it is running over SSH and prints
+the exact command, e.g.:
+
+```
+# on your laptop
+ssh -N -L 8461:localhost:8461 you@lab-server
+# then open the http://localhost:8461/?token=... link kscope printed
+```
+
+**Tailscale** (no tunnel). If both machines are on your tailnet:
+
+```
+kscope --tailscale     # prints http://lab-server.<tailnet>.ts.net:8461/?token=...
+```
+
+kscope then listens on the Tailscale address as well as localhost, so any of your
+devices (laptop, tablet) can open the link.
 
 ### Options
 
@@ -60,6 +83,8 @@ kscope [DIR]                 xv6 source directory (default: .)
   --stop-at-main             stop at the kernel's main()
   --no-build                 skip `make`
   --port N / --host ADDR     web UI address (default 127.0.0.1:8461)
+  --tailscale                also listen on this machine's Tailscale address
+  --token T                  fixed access token (default: random; or KSCOPE_TOKEN)
   --gdb PATH                 which gdb to use
 ```
 
@@ -88,6 +113,22 @@ number to toggle a breakpoint; click the console to type into the xv6 shell.
   the process table is, how to find each CPU's current process, how to read page
   tables, what a panic message means. The web UI only knows general ideas
   (CPU, process, address space, frame), so adding a kernel means adding a profile.
+
+## Security
+
+The kscope page controls a debugger attached to your kernel, so treat its link like a
+password:
+
+* Every request needs the random **access token** in the printed link. The first
+  visit stores it in a `SameSite=Strict`, HttpOnly cookie and removes it from the
+  address bar. This matters on shared lab machines, where other users could
+  otherwise connect to your port on `localhost`.
+* WebSocket connections from other web sites are refused (Origin check). A page in
+  your browser cannot drive kscope.
+* User input never reaches gdb as a raw command: line breaks are rejected, breakpoint
+  locations are quoted, and gdb's `$_shell()` is blocked in expressions.
+* The default bind address is `127.0.0.1`. Use `--tailscale` or an SSH tunnel to
+  reach it from elsewhere, rather than `--host 0.0.0.0`.
 
 ## For instructors
 
