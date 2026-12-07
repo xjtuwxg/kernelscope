@@ -23,7 +23,9 @@
     <span class="sep"></span>
     <label class="cpu-pick">CPU <select id="cpu-select"></select></label>
     <span class="sep"></span>
-    <button id="restart" title="Rebuild and reboot">⟲ Rebuild &amp; reboot</button>
+    <button id="restart" title="Rebuild (make) and boot again. Breakpoints are kept.">⟲ Rebuild &amp; reboot</button>
+    <label class="cpu-pick" title="Where the next boot stops, so you can follow the boot sequence">stop at <select id="boot-stop"></select></label>
+    <button id="poweroff" title="Power off: stop QEMU. Breakpoints are kept for the next boot.">Power off</button>
     <button id="record" title="Record this session to a file: console, every stop, and memory at each stop. Open it later with: kscope replay FILE">● Record</button>
     <span class="sep"></span>
     <label class="cpu-pick" title="Assignment lens: presets from .kscope/lenses/">Lens <select id="lens-select"></select></label>
@@ -47,14 +49,23 @@
 <main id="layout">
   <section id="left">
     <div id="source-pane" class="pane">
-      <div class="pane-head">
-        <input id="file-filter" placeholder="Open file…" list="file-list" autocomplete="off">
-        <datalist id="file-list"></datalist>
-        <span id="source-title" class="muted"></span>
-        <span class="grow"></span>
+      <div class="pane-head src-head">
+        <button id="tree-toggle" class="small" title="Show or hide the file list">☰</button>
+        <button id="nav-back" class="small" title="Back (Alt+←)">←</button>
+        <button id="nav-fwd" class="small" title="Forward (Alt+→)">→</button>
+        <div id="src-tabs"></div>
         <input id="break-input" placeholder="break at: func or file:line" autocomplete="off">
       </div>
-      <div id="source" class="code" tabindex="0"></div>
+      <div id="source-body">
+        <nav id="file-tree">
+          <input id="tree-filter" placeholder="Filter files…" autocomplete="off">
+          <div id="tree-list"></div>
+        </nav>
+        <div id="source-col">
+          <div id="source-title" class="muted mono"></div>
+          <div id="source" class="code" tabindex="0"></div>
+        </div>
+      </div>
     </div>
     <div id="splitter" title="drag to resize"></div>
     <div id="console-pane" class="pane">

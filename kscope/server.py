@@ -144,6 +144,8 @@ class Server:
                 result = None
             elif cmd == "source":
                 result = s.source(a["file"])
+            elif cmd == "definition":
+                result = await asyncio.to_thread(s.definition, str(a["name"]))
             elif cmd == "break":
                 result = await s.break_insert(a["location"])
             elif cmd == "unbreak":
@@ -170,7 +172,13 @@ class Server:
             elif cmd == "eval":
                 result = await s.evaluate(a["expr"], a.get("thread"), a.get("frame"))
             elif cmd == "restart":
-                asyncio.create_task(s.restart())
+                stop_at = a.get("stop_at") or None
+                if stop_at and stop_at not in [b["id"] for b in s.profile.boot_stops()]:
+                    raise ValueError(f"unknown boot stop {stop_at!r}")
+                asyncio.create_task(s.restart(stop_at))
+                result = None
+            elif cmd == "poweroff":
+                await s.poweroff()
                 result = None
             elif cmd == "snapshot":
                 await s.refresh()

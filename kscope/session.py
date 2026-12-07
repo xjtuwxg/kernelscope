@@ -19,6 +19,8 @@ from typing import Any, Awaitable, Callable
 from . import lens as lensmod
 from .memview import BadAddress, Layout, PhysMem
 from .mi import GdbMI, MIError
+from .profiles.boot import LineMap, x86_call_len
+from .srcindex import SourceIndex
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GDBSIDE = os.path.join(HERE, "gdbside")
@@ -135,6 +137,12 @@ class Queries:
         with open(os.path.join(self.profile.src, name), errors="replace") as f:
             return {"file": name, "text": f.read()}
 
+    def definition(self, name: str) -> list[dict]:
+        """Where a function, type, macro, variable or label is defined."""
+        if getattr(self, "_srcindex", None) is None or self._srcindex.root != self.profile.src:
+            self._srcindex = SourceIndex(self.profile.src)
+        return self._srcindex.find(name, self.profile.source_files())[:20]
+
     def pagetable(self, pid: int | None, cr3: int | None = None) -> dict:
         self._require("pagetable.tree")
         root = cr3 if cr3 is not None else self.profile.pgdir_for_pid(pid)
@@ -188,7 +196,11 @@ class Session(Queries):
         self.cpus = cpus
         self.do_build = build
         self.gdb_path = gdb or next((p for p in map(shutil.which, profile.gdb_candidates) if p), "gdb")
-        self.stop_at_start = stop_at_start
+        self.boot_stop: str | None = "main" if stop_at_start else None  # where a boot stops
+        self._boot_tbp: int | None = None      # temporary breakpoint for that stop
+        self._bootmap: LineMap | None = None   # source lines of boot code gdb cannot step
+        self._boot_step: dict | None = None    # a source-line step in boot code, in progress
+        self._bp_seq = 0                       # numbers for breakpoints waiting for a boot
         self.state = "idle"  # idle|building|booting|running|stopped|exited|error
         self._sink: Callable[[dict], Awaitable[None]] = self._noop
         self.tmp = tempfile.mkdtemp(prefix="kscope-")
@@ -254,9 +266,14 @@ class Session(Queries):
         self._to_user = None
         self._user_syms = None
         self._return_sites = None
-        self.breakpoints.clear()
+        self._boot_step = None
+        self._boot_tbp = None
+        self._bootmap = None
+        self._regmap = None
+        self._pend_all()  # user breakpoints are set again once gdb is up
         self.internal_bps.clear()
         await self.broadcast({"type": "reset"})
+        await self._broadcast_bps()
         if self.do_build:
             await self._set_state("building")
             ok = await self._build()
@@ -276,16 +293,32 @@ class Session(Queries):
             return
         self._tasks.append(asyncio.create_task(self._poll_loop(gen)))
         self._tasks.append(asyncio.create_task(self._events_loop(gen)))
-        if self.stop_at_start:
-            await self.break_insert("main")
+        try:
+            await self._boot_lines()  # so boot code takes breakpoints by line
+        except Exception as e:  # never stop a boot over this
+            await self._console(f"[kscope] boot code lines unavailable: {e}\n")
+        await self._insert_pending()
         if self.lens:
             await self._apply_lens_gdb()
         if self.record_path and not self.recorder:
             await self.record(True, None if self.record_path == "auto" else self.record_path)
+        where = next((b for b in self.profile.boot_stops() if b["id"] == self.boot_stop), None)
+        if where and where["location"] is None:  # QEMU has not run a single instruction yet
+            await self._console(f"[kscope] stopped at {where['label']}: nothing has run yet\n")
+            await self._handle_stop({"reason": "boot", "thread-id": "1", "frame": {}}, gen)
+            return
+        if where:
+            try:
+                rec = await self.gdb.cmd(f'-break-insert -t "{where["location"]}"')
+                self._boot_tbp = int(rec["results"]["bkpt"]["number"])
+            except MIError as e:
+                await self._console(f"[kscope] cannot stop at {where['label']}: {e}\n")
         await self._resume("-exec-continue")
 
     async def stop(self) -> None:
         self._gen += 1
+        self._boot_step = None
+        self._bootmap = None
         for t in self._tasks:
             t.cancel()
         self._tasks.clear()
@@ -309,9 +342,26 @@ class Session(Queries):
             except OSError:
                 pass
 
-    async def restart(self) -> None:
+    async def restart(self, stop_at: str | None = None) -> None:
+        if stop_at is not None and stop_at not in [b["id"] for b in self.profile.boot_stops()]:
+            raise ValueError(f"unknown boot stop {stop_at!r}")
+        self.boot_stop = stop_at
+        await self._capture_done()
         await self.stop()
         await self.start()
+
+    async def poweroff(self) -> None:
+        """Turn the machine off (QEMU and gdb exit). Breakpoints are kept for the next boot."""
+        await self._capture_done()
+        await self.stop()
+        self.last_stop = None
+        self.last_snapshot = None
+        self.crash = None
+        self._pend_all()
+        await self.broadcast({"type": "reset"})
+        await self._broadcast_bps()
+        await self._console("\n[kscope] powered off\n")
+        await self._set_state("off", "powered off: Build & boot starts it again")
 
     async def shutdown(self) -> None:
         if self.recorder:
@@ -564,6 +614,7 @@ class Session(Queries):
     def _on_exec(self, cls: str, res: dict) -> None:
         if cls == "running":
             if self._transient == 0 and self.state != "running":
+                self.state = "running"  # now: a stop record may follow at once
                 asyncio.ensure_future(self._set_state("running"))
                 asyncio.ensure_future(self.broadcast({"type": "running"}))
         elif cls == "stopped":
@@ -591,6 +642,12 @@ class Session(Queries):
         if action == "to_user":
             await self.run_to_user(thread)
             return
+        if action in ("step", "next", "finish") and self._in_boot_code(thread):
+            if action == "finish":
+                raise ValueError("Finish does not work in boot code: there are no call frames to return "
+                                 "through yet. Use Next, or set a breakpoint.")
+            await self._boot_step_start(thread or 1, action)
+            return
         cmds = {"continue": "-exec-continue", "step": "-exec-step", "next": "-exec-next",
                 "finish": "-exec-finish", "stepi": "-exec-step-instruction",
                 "nexti": "-exec-next-instruction"}
@@ -599,7 +656,13 @@ class Session(Queries):
             raise ValueError(f"unknown action {action}")
         if thread is not None and action != "continue":
             c += f" --thread {thread}"
-        await self._resume(c)
+        try:
+            await self._resume(c)
+        except MIError as e:
+            if action not in ("step", "next") or "Cannot find bounds" not in str(e):
+                raise
+            # no symbols here (firmware, boot ROM): one instruction is the best a step can do
+            await self._resume("-exec-step-instruction" + (f" --thread {thread}" if thread is not None else ""))
 
     # ---------------------------------------------------------- kernel -> user
     async def _user_return_points(self) -> list[int]:
@@ -725,26 +788,195 @@ class Session(Queries):
                 self._transient -= 1
 
     # ---------------------------------------------------------- breakpoints
-    async def break_insert(self, location: str) -> dict:
-        async def go():
-            esc = location.replace("\\", "\\\\").replace('"', '\\"')
-            rec = await self.gdb.cmd(f'-break-insert "{esc}"')
-            b = rec["results"]["bkpt"]
-            bp = {"number": int(b["number"]), "location": location, "file": b.get("file"),
-                  "line": int(b["line"]) if b.get("line") else None, "func": b.get("func"),
-                  "addr": b.get("addr")}
-            self.breakpoints[bp["number"]] = bp
-            return bp
-        bp = await self._with_stopped(go)
+    # Breakpoints outlive a reboot: while the machine is off or booting they
+    # are "pending" (negative numbers) and are set again once gdb is up.
+    async def _broadcast_bps(self) -> None:
         await self.broadcast({"type": "breakpoints", "list": list(self.breakpoints.values())})
+
+    def _live(self) -> bool:
+        return self.gdb is not None and self.state in ("running", "stopped")
+
+    def _pending_bp(self, location: str, old: dict | None = None) -> dict:
+        self._bp_seq += 1
+        file = line = None
+        m = re.fullmatch(r"(.+):(\d+)", location.strip())
+        if m:
+            file, line = m.group(1), int(m.group(2))
+        bp = {"number": -1000 - self._bp_seq, "location": location, "file": file, "line": line,
+              "func": None, "addr": None, **({k: old.get(k) for k in ("file", "line", "func")} if old else {}),
+              "pending": True}
+        self.breakpoints[bp["number"]] = bp
+        return bp
+
+    def _pend_all(self) -> None:
+        """Turn every user breakpoint into a pending one (lens ones are set by the lens)."""
+        old = [b for n, b in self.breakpoints.items() if n not in self.lens_bps]
+        self.breakpoints.clear()
+        self.lens_bps.clear()
+        for b in old:
+            self._pending_bp(b["location"], b)
+
+    async def _insert_bp(self, location: str) -> dict:
+        where = location
+        m = re.fullmatch(r"(.+):(\d+)", location.strip())
+        boot_addr = self._bootmap.address_of(m.group(1), int(m.group(2))) if (m and self._bootmap) else None
+        if boot_addr is not None:
+            where = f"*0x{boot_addr:x}"  # boot code: where the line runs, not where it was linked
+        esc = where.replace("\\", "\\\\").replace('"', '\\"')
+        rec = await self.gdb.cmd(f'-break-insert "{esc}"')
+        b = rec["results"]["bkpt"]
+        bp = {"number": int(b["number"]), "location": location, "file": b.get("file"),
+              "line": int(b["line"]) if b.get("line") else None, "func": b.get("func"),
+              "addr": b.get("addr")}
+        if boot_addr is not None:
+            bp.update(file=m.group(1), line=int(m.group(2)))
+        self.breakpoints[bp["number"]] = bp
+        return bp
+
+    async def _insert_pending(self) -> None:
+        for n, b in list(self.breakpoints.items()):
+            if not b.get("pending"):
+                continue
+            self.breakpoints.pop(n, None)
+            try:
+                await self._insert_bp(b["location"])
+            except MIError as e:
+                await self._console(f"[kscope] breakpoint {b['location']} could not be set again: {e}\n")
+        await self._broadcast_bps()
+
+    async def break_insert(self, location: str) -> dict:
+        if not self._live():
+            bp = self._pending_bp(location)
+            await self._broadcast_bps()
+            return bp
+        bp = await self._with_stopped(lambda: self._insert_bp(location))
+        await self._broadcast_bps()
         return bp
 
     async def break_delete(self, number: int) -> None:
-        async def go():
-            await self.gdb.cmd(f"-break-delete {number}")
+        b = self.breakpoints.get(number)
+        if b is not None and b.get("pending"):
             self.breakpoints.pop(number, None)
-        await self._with_stopped(go)
-        await self.broadcast({"type": "breakpoints", "list": list(self.breakpoints.values())})
+        elif self._live():
+            async def go():
+                await self.gdb.cmd(f"-break-delete {number}")
+                self.breakpoints.pop(number, None)
+            await self._with_stopped(go)
+        else:
+            self.breakpoints.pop(number, None)
+        await self._broadcast_bps()
+
+    # ---------------------------------------------------------- boot code
+    def _thread_regs(self, thread: int | None) -> dict:
+        for t in (self.last_stop or {}).get("threads", []):
+            if t["id"] == (thread or 1):
+                return t.get("regs") or {}
+        return {}
+
+    def _in_boot_code(self, thread: int | None) -> bool:
+        return self.profile.boot_mode(self._thread_regs(thread))
+
+    async def _read_regs(self, thread: int) -> dict:
+        want = self._regmap
+        r = await self.gdb.cmd(f"-data-list-register-values --thread {thread} --frame 0 x "
+                               + " ".join(str(i) for i in want.values()))
+        inv = {v: k for k, v in want.items()}
+        return {inv[int(rv["number"])]: rv["value"] for rv in r["results"]["register-values"]}
+
+    async def _boot_lines(self) -> LineMap:
+        """Source lines for boot code, built the first time it is needed."""
+        if self._bootmap is not None:
+            return self._bootmap
+        m = LineMap()
+        self._bootmap = m
+        info = await asyncio.to_thread(self.profile.boot_debug, self.tmp)
+        notes = list(info.get("notes", []))
+        for path in info.get("symbol_files", []):
+            try:
+                await self.gdb.console(f'add-symbol-file "{path}"')
+            except MIError as e:
+                notes.append(f"cannot load {os.path.basename(path)}: {e}")
+        for f, delta, only in info.get("line_files", []):
+            try:
+                r = await self.gdb.cmd(f'-symbol-list-lines "{f}"')
+                m.add(f, [(int(x["pc"], 16), int(x["line"])) for x in r["results"].get("lines", [])],
+                      delta, only)
+            except (MIError, KeyError, ValueError):
+                notes.append(f"no line information for {f}")
+        for n in notes:
+            await self._console(f"[kscope] boot code: {n}\n")
+        m.notes = notes
+        return m
+
+    async def _boot_frame(self, regs: dict, gdb_frame: dict) -> dict:
+        pc = self.profile.boot_pc(regs)
+        frame = {"level": "0", "addr": hex(pc) if pc is not None else gdb_frame.get("addr"), "func": None,
+                 "boot": True}
+        if pc is None:
+            return frame
+        loc = (await self._boot_lines()).lookup(pc)
+        if loc:
+            file, line, delta = loc
+            frame.update(file=file, line=str(line))
+            if delta and self.profile.syms:
+                r = self.profile.syms.lookup(pc - delta)
+                frame["func"] = r[0] if r else None
+            else:
+                frame["func"] = gdb_frame.get("func")
+        return self._norm_frame(frame)
+
+    BOOT_STEP_LIMIT = 3000
+
+    async def _boot_step_start(self, thread: int, action: str) -> None:
+        regs = self._thread_regs(thread)
+        here = (await self._boot_lines()).line_at(self.profile.boot_pc(regs))
+        self._boot_step = {"thread": thread, "action": action, "start": here, "n": 0, "tbp": None}
+        await self._boot_step_go(regs)
+
+    async def _boot_step_go(self, regs: dict) -> None:
+        """One more instruction of a source-line step in boot code. "next" runs
+        over a call by stopping at its return address."""
+        bs = self._boot_step
+        bs["n"] += 1
+        self._stopped_evt.clear()
+        if bs["action"] == "next":
+            pc = self.profile.boot_pc(regs)
+            try:
+                r = await self.gdb.cmd(f"-data-read-memory-bytes 0x{pc:x} 16")
+                code = bytes.fromhex(r["results"]["memory"][0]["contents"])
+            except (MIError, KeyError, IndexError, ValueError):
+                code = b""
+            n = x86_call_len(code, self.profile.boot_bits(regs)) if code else None
+            if n:
+                rec = await self.gdb.cmd(f"-break-insert -t *0x{pc + n:x}")
+                bs["tbp"] = int(rec["results"]["bkpt"]["number"])
+                await self.gdb.cmd("-exec-continue")
+                return
+        await self.gdb.cmd(f"-exec-step-instruction --thread {bs['thread']}")
+
+    async def _boot_step_more(self, res: dict, thread: int) -> bool:
+        """Called at a stop during a boot step: keep going (True) or report it."""
+        bs = self._boot_step
+        bkpt = res.get("bkptno")
+        ours = res.get("reason") == "end-stepping-range" or (
+            bs["tbp"] is not None and bkpt is not None and int(bkpt) == bs["tbp"])
+        if bs["tbp"] is not None and not (bkpt is not None and int(bkpt) == bs["tbp"]):
+            try:
+                await self.gdb.cmd(f"-break-delete {bs['tbp']}")
+            except MIError:
+                pass
+        bs["tbp"] = None
+        if not ours or thread != bs["thread"]:
+            self._boot_step = None
+            return False
+        regs = await self._read_regs(thread)
+        if bs["start"] is not None and bs["n"] < self.BOOT_STEP_LIMIT and self.profile.boot_mode(regs):
+            here = (await self._boot_lines()).line_at(self.profile.boot_pc(regs))
+            if here is None or here == bs["start"]:
+                await self._boot_step_go(regs)
+                return True
+        bs["done"] = True
+        return False
 
     TRACE_GROUPS = ("syscalls", "switches", "traps")
 
@@ -845,6 +1077,22 @@ class Session(Queries):
     async def _handle_stop(self, res: dict, gen: int) -> None:
         thread = int(res.get("thread-id", 1) or 1)
         bkpt = res.get("bkptno")
+        boot_note = None
+        if self._boot_step:
+            try:
+                if await self._boot_step_more(res, thread):
+                    return
+            except MIError:
+                pass
+            bs, self._boot_step = self._boot_step, None
+            if bs and bs.get("done"):
+                res = {**res, "reason": "end-stepping-range"}
+                if bs["n"] >= self.BOOT_STEP_LIMIT:
+                    boot_note = (f"stopped after {bs['n']} instructions without reaching another source "
+                                 f"line (a loop?)")
+        if self._boot_tbp is not None and bkpt is not None and int(bkpt) == self._boot_tbp:
+            res = {**res, "reason": "boot"}
+            self._boot_tbp = None
         entered_user, self._stepping_to_user = getattr(self, "_stepping_to_user", False), False
         if self._to_user:
             tu = self._to_user
@@ -874,9 +1122,13 @@ class Session(Queries):
         await self._set_state("stopped")
         stop = {"reason": res.get("reason", "?"), "thread": thread,
                 "frame": self._norm_frame(res.get("frame", {})), "bkptno": res.get("bkptno")}
+        if boot_note:
+            stop["note"] = boot_note
         try:
             stop["threads"] = await self._threads_detail()
             me = next((t for t in stop["threads"] if t["id"] == thread), None)
+            if me and (me.get("boot_frame") or not stop["frame"].get("addr")):
+                stop["frame"] = me["frame"]
             if me and self.profile.user_mode(me["regs"]) and await self._load_user_symbols(me):
                 stop["threads"] = await self._threads_detail()  # again, now with user symbols
                 stop["frame"] = next((t["frame"] for t in stop["threads"] if t["id"] == thread), stop["frame"])
@@ -891,6 +1143,8 @@ class Session(Queries):
             t["pt_root"] = self.profile.pt_root_from_regs(t["regs"])
             t["reg_notes"] = self.profile.reg_notes(t["regs"], procs)
             t["user"] = self.profile.user_mode(t["regs"])
+            t["mode"] = self.profile.cpu_mode(t["regs"])
+            t["boot"] = self.profile.boot_stage(t["regs"], [f.get("func") for f in t.get("bt", [])])
         stop["watch"] = await self._eval_watches(thread)
         bk = int(stop["bkptno"]) if stop.get("bkptno") else None
         if bk is not None and bk < 0:  # an internal trace point stopped for a pause request
@@ -943,6 +1197,12 @@ class Session(Queries):
                 except MIError:
                     pass
                 entry["bt"] = frames
+                if self.profile.boot_mode(entry["regs"]):
+                    # gdb thinks this is 64-bit code and has no lines for it: use ours,
+                    # and drop the backtrace (it cannot unwind 16/32-bit frames)
+                    entry["frame"] = await self._boot_frame(entry["regs"], entry["frame"])
+                    entry["bt"] = [entry["frame"]]
+                    entry["boot_frame"] = True
             except MIError as e:
                 entry["error"] = str(e)
             out.append(entry)
@@ -1107,7 +1367,10 @@ class Session(Queries):
                         "pt_shifts": self.profile.fmt.shifts, "va_bits": self.profile.fmt.va_bits},
             **self.lens_info(),
             "state": self.state,
+            "boot_stops": [{"id": b["id"], "label": b["label"]} for b in self.profile.boot_stops()],
+            "boot_stop": self.boot_stop,
             "files": self.profile.source_files(),
+            "file_groups": self.profile.source_groups(),
             "console": self.console_tail,
             "stop": self.last_stop,
             "snapshot": self.last_snapshot,

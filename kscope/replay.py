@@ -220,6 +220,7 @@ class ReplaySession(Queries):
             "features": lensmod.FEATURES,
             "state": v["state"], "detail": v.get("detail", ""),
             "files": p.source_files(),
+            "file_groups": p.source_groups(),
             "console": v["console"], "stop": v["stop"], "snapshot": v["snapshot"],
             "crash": v["crash"], "user_faults": v["user_faults"], "recording": None,
             "events": v["events"][-5000:], "breakpoints": v["breakpoints"], "trace": v["trace"],
@@ -274,8 +275,11 @@ class ReplaySession(Queries):
     async def run_to_user(self, thread, pid=None):
         raise ValueError(NOT_LIVE.format("step into"))
 
-    async def restart(self):
+    async def restart(self, stop_at=None):
         await self.seek(0)
+
+    async def poweroff(self):
+        raise ValueError(NOT_LIVE.format("power off"))
 
     async def refresh(self):
         await self.broadcast(self.hello())

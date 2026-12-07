@@ -5,7 +5,7 @@ export const S = {
   crash: null, events: [], breakpoints: [], trace: [], traceAvailable: [], syscallNames: {},
   userFaults: [], selectedCpu: 0, prevRegs: {},
   lens: null, lensAvailable: [], lensNotes: [], features: {},
-  recording: null, replay: null,
+  recording: null, replay: null, fileGroups: [], bootStops: [], bootStop: null,
 };
 
 export const featureOff = (f) => !!S.lens?.disable?.includes(f);
@@ -52,8 +52,10 @@ function handle(m) {
         traceAvailable: m.trace_available || [], syscallNames: m.syscall_names || {},
         lens: m.lens, lensAvailable: m.available || [], lensNotes: m.notes || [], features: m.features || {},
         userFaults: m.user_faults || [], recording: m.recording || null, replay: m.replay || null,
-        detail: m.detail || "",
+        detail: m.detail || "", fileGroups: m.file_groups || [], bootStops: m.boot_stops || [],
+        bootStop: m.boot_stop || null,
       });
+      if (m.stop?.thread) S.selectedCpu = m.stop.thread - 1;
       emit("lens");
       emit("hello", m);
       emit("replay");

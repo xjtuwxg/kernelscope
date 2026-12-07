@@ -1,5 +1,6 @@
 // Overview: CPUs, the process state machine (live), process table, memory, locks.
 import { S, on, emit, call, h, hex, stateBadge, isRiscv } from "../core.js";
+import { bootCard } from "./cpu.js";
 
 const NODES = {
   UNUSED: [10, 95], EMBRYO: [180, 95], RUNNABLE: [320, 22], RUNNING: [520, 22], SLEEPING: [420, 168], ZOMBIE: [610, 168],
@@ -105,6 +106,14 @@ export function initOverview(root) {
   function render() {
     const snap = S.snapshot;
     root.innerHTML = "";
+    // while a CPU is still in the boot sequence, say where (the kernel's data is not set up yet)
+    const booting = S.state === "stopped" ? (S.stop?.threads || []).find((t) => t.cpu === S.selectedCpu && t.boot) : null;
+    if (booting) {
+      root.append(h("h3", {}, "Booting"), bootCard(booting),
+        h("div", { class: "muted", style: "margin:-4px 0 12px; font-size:12px" },
+          "Step with Step/Next: the source view follows the boot code. Processes and memory appear once main() has set them up."));
+    }
+    if (S.state === "off") { root.append(h("div", { class: "empty" }, "Powered off. Breakpoints you set now are kept; ⟲ Build & boot starts the machine again.")); return; }
     if (!snap) { root.append(h("div", { class: "empty" }, "Waiting for the kernel to boot…")); return; }
     if (!snap.ok) root.append(h("div", { class: "hint" }, `Could not read kernel state: ${snap.error}`));
     const procs = (snap.procs || []).filter((p) => !p.error);

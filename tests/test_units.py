@@ -389,5 +389,137 @@ class RecordingTest(unittest.TestCase):
             asyncio_run(rs.shutdown())
 
 
+class BootHelpersTest(unittest.TestCase):
+    def test_x86_call_len(self):
+        from kscope.profiles.boot import x86_call_len
+        self.assertEqual(x86_call_len(bytes.fromhex("e8 10 00"), 16), 3)              # call rel16
+        self.assertEqual(x86_call_len(bytes.fromhex("66 e8 10 00 00 00"), 16), 6)     # call rel32 in real mode
+        self.assertEqual(x86_call_len(bytes.fromhex("e8 10 00 00 00"), 32), 5)
+        self.assertEqual(x86_call_len(bytes.fromhex("ff d0"), 32), 2)                 # call *%eax
+        self.assertEqual(x86_call_len(bytes.fromhex("ff 55 08"), 32), 3)              # call *8(%ebp)
+        self.assertEqual(x86_call_len(bytes.fromhex("ff 14 24"), 32), 3)              # call *(%esp)
+        self.assertEqual(x86_call_len(bytes.fromhex("ff 15 00 10 00 00"), 32), 6)     # call *0x1000
+        self.assertEqual(x86_call_len(bytes.fromhex("41 ff d3"), 64), 3)              # call *%r11
+        self.assertIsNone(x86_call_len(bytes.fromhex("eb fe"), 32))                   # jmp .
+        self.assertIsNone(x86_call_len(bytes.fromhex("ff e0"), 32))                   # jmp *%eax
+        self.assertIsNone(x86_call_len(b"", 32))
+
+    def test_line_map(self):
+        from kscope.profiles.boot import LineMap
+        m = LineMap()
+        m.add("bootasm.S", [(0x7c00, 13), (0x7c01, 16), (0x7c03, 17)])
+        m.add("entry.S", [(0xffff800000100020, 47), (0xffff800000100022, 48), (0xffff8000001000cc, 124)],
+              delta=-0xffff800000000000, only=(0xffff800000100000, 0xffff8000001000cc))
+        self.assertEqual(m.line_at(0x7c02), ("bootasm.S", 16))
+        self.assertEqual(m.line_at(0x100021), ("entry.S", 47))
+        self.assertIsNone(m.line_at(0x1000cc))       # outside "only": that code runs high
+        self.assertIsNone(m.line_at(0x7bff))
+        self.assertIsNone(m.line_at(0x7c03 + 200))   # too far past the last row
+        self.assertEqual(m.address_of("entry.S", 48), 0x100022)
+        self.assertIsNone(m.address_of("entry.S", 124))
+
+    def test_x86_modes_and_stages(self):
+        p = Xv6X86_64.__new__(Xv6X86_64)
+        p.kernbase, p.syms = 0xFFFF800000000000, None
+        real = {"rip": "0x7c05", "cs": "0x0", "cr0": "0x10", "cr4": "0x0", "efer": "0x0"}
+        self.assertEqual(p.cpu_mode(real)["name"], "Real mode")
+        self.assertEqual(p.boot_stage(real, [])["current"], "real")
+        self.assertTrue(p.boot_mode(real))
+        self.assertEqual(p.boot_pc({"rip": "0xfff0", "cs": "0xf000", "cr0": "0x10"}), 0xffff0)
+        self.assertEqual(p.boot_stage({"rip": "0xfff0", "cs": "0xf000", "cr0": "0x10"}, [])["current"], "bios")
+        prot = {"rip": "0x7d21", "cs": "0x8", "cr0": "0x11", "efer": "0x0"}
+        self.assertEqual(p.cpu_mode(prot)["name"], "Protected mode")
+        self.assertEqual(p.boot_stage(prot, ["bootmain"])["current"], "prot")
+        self.assertEqual(p.boot_bits(prot), 32)
+        entry = {"rip": "0x100030", "cs": "0x8", "cr0": "0x11", "efer": "0x0"}
+        self.assertEqual(p.boot_stage(entry, [])["current"], "entry")
+        long_ = {"rip": "0xffff8000001055be", "cs": "0x8", "cr0": "0x80010011", "efer": "0x500"}
+        self.assertFalse(p.boot_mode(long_))
+        self.assertEqual(p.cpu_mode(long_)["name"], "Long mode")
+        self.assertEqual(p.boot_stage(long_, ["main"])["current"], "kernel")
+        self.assertIsNone(p.boot_stage(long_, ["scheduler", "mpmain", "main"]))
+        self.assertIsNone(p.pt_root_from_regs({"cr0": "0x11", "cr3": "0x0"}))   # paging off
+        user = {"rip": "0x1000", "cs": "0x23", "cr0": "0x80010011", "efer": "0x500"}
+        self.assertFalse(p.boot_mode(user))
+        self.assertIsNone(p.boot_stage(user, []))
+
+
+class SourceIndexTest(unittest.TestCase):
+    def test_definitions(self):
+        from kscope.srcindex import SourceIndex
+        d = tempfile.mkdtemp()
+        try:
+            with open(os.path.join(d, "proc.h"), "w") as f:
+                f.write("enum procstate { UNUSED, RUNNABLE, RUNNING };\n"
+                        "struct proc {\n  int pid;\n};\nstruct cpu;\n#define NPROC 64\n"
+                        "typedef unsigned int uint;\nint fork(void);\n")
+            with open(os.path.join(d, "proc.c"), "w") as f:
+                f.write("struct {\n  int x;\n} ptable;\nstatic struct proc *initproc;\n\n"
+                        "int\nfork(void)\n{\n  if (x)\n    return 0;\n}\n")
+            with open(os.path.join(d, "entry.S"), "w") as f:
+                f.write("# comment\n.globl start\nstart:\n  call main\n")
+            idx = SourceIndex(d)
+            files = ["proc.h", "proc.c", "entry.S"]
+            find = lambda n: [(h["file"], h["line"], h["kind"]) for h in idx.find(n, files)]
+            self.assertEqual(find("fork"), [("proc.c", 7, "function")])  # not the prototype
+            self.assertEqual(find("proc"), [("proc.h", 2, "struct")])    # not "struct cpu;"
+            self.assertEqual(find("ptable"), [("proc.c", 3, "variable")])
+            self.assertEqual(find("initproc"), [("proc.c", 4, "variable")])
+            self.assertEqual(find("RUNNABLE"), [("proc.h", 1, "enumerator")])
+            self.assertEqual(find("NPROC"), [("proc.h", 6, "macro")])
+            self.assertEqual(find("uint"), [("proc.h", 7, "typedef")])
+            self.assertEqual(find("start"), [("entry.S", 3, "label")])
+            self.assertEqual(find("if"), [])
+            self.assertEqual(find("../etc"), [])
+        finally:
+            import shutil
+            shutil.rmtree(d)
+
+
+class PendingBreakpointTest(unittest.TestCase):
+    def test_breakpoints_wait_for_boot(self):
+        import asyncio
+        from kscope.session import Session
+        d = tempfile.mkdtemp()
+        try:
+            for n in ("proc.h", "swtch.S", "memlayout.h"):
+                open(os.path.join(d, n), "w").close()
+            with open(os.path.join(d, "Makefile"), "w") as f:
+                f.write("CFLAGS = -m64\nULIB = ulib.o usys.o\nUPROGS=\\\n\t_cat\\\n\t_sh\\\n\n")
+            for n in ("main.c", "proc.c", "cat.c", "sh.c", "ulib.c", "user.h", "bootasm.S", "defs.h"):
+                open(os.path.join(d, n), "w").close()
+            prof = Xv6X86_64(d)
+            groups = {g["title"]: g["files"] for g in prof.source_groups()}
+            self.assertEqual(groups["Boot"], ["bootasm.S", "main.c"])
+            self.assertEqual(groups["User programs"], ["cat.c", "sh.c"])
+            self.assertEqual(sorted(groups["User library"]), ["ulib.c", "user.h"])
+            self.assertEqual(groups["Kernel"], ["proc.c", "swtch.S"])
+            self.assertEqual(groups["Kernel headers"], ["defs.h", "memlayout.h", "proc.h"])
+            s = Session(prof, build=False)
+            sent = []
+
+            async def bc(m):
+                sent.append(m)
+            s.broadcast = bc
+
+            async def go():
+                bp = await s.break_insert("main.c:21")
+                self.assertTrue(bp["pending"])
+                self.assertEqual((bp["file"], bp["line"]), ("main.c", 21))
+                bp2 = await s.break_insert("fork")
+                await s.break_delete(bp2["number"])
+                self.assertEqual([b["location"] for b in s.breakpoints.values()], ["main.c:21"])
+                s._pend_all()  # as on a reboot: still there, still pending
+                self.assertEqual([b["location"] for b in s.breakpoints.values()], ["main.c:21"])
+                with self.assertRaises(ValueError):
+                    await s.restart("nowhere")
+                await s.shutdown()
+            asyncio.run(go())
+            self.assertEqual(sent[-1]["type"], "breakpoints")
+        finally:
+            import shutil
+            shutil.rmtree(d, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()

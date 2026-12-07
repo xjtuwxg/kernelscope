@@ -78,7 +78,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--cpus", type=int, help="number of CPUs (default: the Makefile's)")
     ap.add_argument("--no-build", action="store_true", help="do not run make first")
     ap.add_argument("--no-browser", action="store_true", help="do not open a browser")
-    ap.add_argument("--stop-at-main", action="store_true", help="stop at the kernel's main()")
+    ap.add_argument("--stop-at", metavar="WHERE",
+                    help="stop the boot at: first (the first instruction), loader (x86 boot loader), "
+                         "entry (kernel entry), start (RISC-V start()), or main")
+    ap.add_argument("--stop-at-main", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--gdb", help="gdb binary to use (default: depends on the kernel's architecture)")
     ap.add_argument("--lens", help="assignment lens: a name from .kscope/lenses/ or a path to a "
                                    ".toml/.json file")
@@ -137,6 +140,12 @@ def main(argv: list[str] | None = None) -> int:
         record = os.path.abspath(record)
     session = Session(profile, cpus=args.cpus, build=not args.no_build, gdb=args.gdb,
                       stop_at_start=args.stop_at_main, lens=lens, record=record)
+    if args.stop_at:
+        ids = [b["id"] for b in profile.boot_stops()]
+        if args.stop_at not in ids:
+            print(f"kscope: --stop-at must be one of: {', '.join(ids)}", file=sys.stderr)
+            return 2
+        session.boot_stop = args.stop_at
     return _serve(session, args, f"{profile.title} at {src}")
 
 

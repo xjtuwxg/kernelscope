@@ -96,6 +96,7 @@ class Recorder:
         for rel in prof.source_files():
             self._add_file(rel)
         self._add_file(os.path.relpath(prof.kernel_elf, prof.src))
+        self._add_file("Makefile")  # which files are user programs, for the file tree
         hello = session.hello()
         hello["recording"] = None
         self.on_msg(hello)

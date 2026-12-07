@@ -136,6 +136,52 @@ class Xv6Base:
                     out.append(os.path.join(sub, n) if sub else n)
         return out
 
+    boot_files: list[str] = []  # sources of the boot sequence, in order
+
+    def _makefile_programs(self) -> tuple[set[str], set[str]]:
+        """User program names (UPROGS) and user library sources (ULIB) from the Makefile."""
+        try:
+            with open(os.path.join(self.src, "Makefile"), errors="replace") as f:
+                mk = f.read()
+        except OSError:
+            return set(), set()
+        progs: set[str] = set()
+        m = re.search(r"^UPROGS\s*[+:]?=((?:.*\\\n)*.*)$", mk, re.M)
+        if m:
+            progs = set(re.findall(r"_(\w+)", m.group(1)))
+        libs: set[str] = set()
+        m = re.search(r"^ULIB\s*[+:]?=(.*)$", mk, re.M)
+        if m:
+            libs = set(re.findall(r"(\w+)\.o", m.group(1)))
+        return progs, libs
+
+    def source_groups(self) -> list[dict]:
+        """The source files in groups for the file tree: boot, kernel, headers, user."""
+        files = self.source_files()
+        progs, libs = self._makefile_programs()
+        groups: dict[str, list[str]] = {"Boot": [], "Kernel": [], "Kernel headers": [],
+                                        "User programs": [], "User library": [], "Other": []}
+        usub = self.user_subdir
+        for f in files:
+            d, base = os.path.split(f)
+            stem = os.path.splitext(base)[0]
+            in_user = bool(usub) and usub != self.kernel_subdir and d == usub
+            if f in self.boot_files:
+                g = "Boot"
+            elif stem in libs or base == "user.h" or (in_user and (base.endswith(".h") or base.endswith(".S"))):
+                g = "User library"
+            elif stem in progs or in_user:
+                g = "User programs"
+            elif base.endswith(".h"):
+                g = "Kernel headers"
+            elif d == self.kernel_subdir and base.endswith((".c", ".S")) and stem != "mkfs":
+                g = "Kernel"
+            else:
+                g = "Other"
+            groups[g].append(f)
+        groups["Boot"].sort(key=lambda f: self.boot_files.index(f))
+        return [{"title": t, "files": fs} for t, fs in groups.items() if fs]
+
     def user_elf(self, name: str) -> str | None:
         """The built user program for a process name (xv6 names binaries _name)."""
         if not name or "/" in name or name.startswith("."):
@@ -157,6 +203,21 @@ class Xv6Base:
             return None
         line = out.stdout.strip().splitlines()[-1] if out.stdout.strip() else ""
         return line.split() if out.returncode == 0 and "qemu" in line else None
+
+    def _make_vars(self, names: list[str]) -> dict[str, str]:
+        """Values of Makefile variables (CC, LD, ...), so a course toolchain prefix is respected."""
+        if not shutil.which("make"):
+            return {}
+        expr = "|".join(f"$({n})" for n in names)
+        try:
+            out = subprocess.run(["make", "-s", "--eval", f"kscope-print-vars: ; @echo '{expr}'",
+                                  "kscope-print-vars"],
+                                 cwd=self.src, capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.SubprocessError):
+            return {}
+        line = out.stdout.strip().splitlines()[-1] if out.stdout.strip() else ""
+        vals = line.split("|")
+        return dict(zip(names, vals)) if out.returncode == 0 and len(vals) == len(names) else {}
 
     def _syscall_names(self) -> dict[int, str]:
         names = {}
@@ -584,6 +645,44 @@ class Xv6Base:
         view["tf"] = {k: v for k, v in tf.items() if isinstance(v, int)}
         view["state"] = p["state"].enum()
         return view
+
+    # ------------------------------------------------------------ boot
+    def _syms_now(self) -> SymbolTable | None:
+        """The kernel symbols, read now if the kernel is built but they were not loaded yet."""
+        if self.syms is None and os.path.exists(self.kernel_elf):
+            try:
+                self.load_symbols()
+            except (OSError, ValueError, IndexError):
+                pass
+        return self.syms
+
+    def boot_stops(self) -> list[dict]:
+        """Where "reboot and stop at ..." can stop: id, label, gdb location
+        (None: the very first instruction, before anything runs)."""
+        return [{"id": "main", "label": "main()", "location": "main"}]
+
+    def boot_mode(self, regs: dict) -> bool:
+        """Is this CPU in boot code that gdb cannot step by source line?"""
+        return False
+
+    def boot_pc(self, regs: dict) -> int | None:
+        return None
+
+    def boot_bits(self, regs: dict) -> int:
+        return 64
+
+    def boot_debug(self, tmp: str) -> dict:
+        """Extra line information for boot code: {"symbol_files": [paths for
+        add-symbol-file], "line_files": [(source, pc delta, (lo, hi) or None)], "notes": [...]}"""
+        return {"symbol_files": [], "line_files": [], "notes": []}
+
+    def cpu_mode(self, regs: dict) -> dict | None:
+        """The CPU's operating mode, decoded for students."""
+        return None
+
+    def boot_stage(self, regs: dict, funcs: list[str]) -> dict | None:
+        """Which step of the boot sequence this CPU is in: {"stages": [...], "current": id}."""
+        return None
 
     # ------------------------------------------------------------ crashes
     def panic_hint(self, msg: str) -> str | None:

@@ -2,6 +2,31 @@
 // a gdb expression box, and the breakpoint list.
 import { S, on, call, h, goToSource, featureOff } from "../core.js";
 
+// The CPU's operating mode and, while it boots, where it is in the boot sequence.
+export function bootCard(t) {
+  const card = h("div", { class: "card mode-card" });
+  const m = t.mode;
+  if (m) {
+    card.append(h("div", { class: "row" }, h("b", {}, `CPU ${t.cpu}: ${m.name}`),
+      h("span", { class: "muted" }, `${m.bits}-bit · paging ${m.paging ? "on" : "off"}`)));
+    card.append(h("div", { class: "muted", style: "font-size:12px" }, m.text));
+    card.append(h("div", { class: "flagrow" }, (m.flags || []).map((f) =>
+      h("span", { class: `mode-flag${f.on ? " on" : ""}`, title: `${f.what}: ${f.on ? "on" : "off"}` }, f.name))));
+  }
+  const b = t.boot;
+  if (b) {
+    const i = b.stages.findIndex((s) => s.id === b.current);
+    card.append(h("div", { class: "boot-strip" }, b.stages.map((s, k) =>
+      h("span", { class: `boot-st${k < i ? " done" : ""}${k === i ? " now" : ""}${s.file ? " file" : ""}`,
+                  title: s.file ? `${s.text}\n\nClick to open ${s.file}` : s.text,
+                  onclick: () => s.file && goToSource(s.file, null) }, s.title))));
+    const cur = b.stages[i];
+    if (cur) card.append(h("div", { class: "boot-now" }, h("b", {}, `Boot step ${i + 1} of ${b.stages.length}: ${cur.title}. `), cur.text,
+      b.note ? h("div", { class: "muted", style: "margin-top:4px" }, b.note) : null));
+  }
+  return card;
+}
+
 export function initCpu(root) {
   const out = [];
   function render() {
@@ -19,6 +44,7 @@ export function initCpu(root) {
       for (const w of S.stop.watch) box.append(h("div", {}, h("b", {}, w.expr), " = ", w.error ? h("span", { class: "result-bad" }, w.error) : w.value));
       root.append(box);
     }
+    if (t.mode || t.boot) root.append(bootCard(t));
     root.append(h("h3", {}, `CPU ${t.cpu}: backtrace`));
     const bt = h("div", { class: "bt" });
     for (const f of t.bt || []) {

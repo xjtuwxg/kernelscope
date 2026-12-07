@@ -35,6 +35,57 @@ class _Boot:
     def test_boot_inspect(self):
         asyncio.run(self._run())
 
+    def test_boot_sequence(self):
+        asyncio.run(self._boot_sequence())
+
+    async def _boot_sequence(self):
+        """Stop the boot early, step boot code by source line, and keep a
+        breakpoint across power off and reboot."""
+        prof = detect_profile(self.src)(self.src)
+        s = Session(prof, build=True)
+
+        async def bc(m):
+            pass
+        s.broadcast = bc
+        stopped = lambda: s.state == "stopped" and s.last_stop is not None
+
+        def me():
+            return next(t for t in s.last_stop["threads"] if t["id"] == s.last_stop["thread"])
+        try:
+            # a breakpoint set before the machine runs is kept until it boots
+            bp = await s.break_insert(f"{prof.boot_files[-1]}:{self.main_line}")
+            self.assertTrue(bp["pending"])
+            s.boot_stop = "first"
+            await s.start()
+            self.assertTrue(await _until(stopped), s.state)
+            self.assertEqual(s.last_stop["reason"], "boot")
+            self.assertIn(me()["boot"]["current"], ("bios", "rom"))
+            self.assertFalse(any(b.get("pending") for b in s.breakpoints.values()))
+
+            await s.restart(self.early_stop)
+            self.assertTrue(await _until(stopped), s.state)
+            self.assertEqual(s.last_stop["reason"], "boot")
+            first = s.last_stop["frame"]
+            self.assertEqual(first.get("file"), self.early_file, first)
+            for _ in range(3):  # Next moves one source line at a time
+                before = s.last_stop
+                await s.run_control("next", s.last_stop["thread"])
+                self.assertTrue(await _until(lambda: stopped() and s.last_stop is not before, 10))
+            self.assertEqual(s.last_stop["frame"].get("file"), self.early_file)
+            self.assertGreater(int(s.last_stop["frame"]["line"]), int(first["line"]))
+            self.assertIsNotNone(me()["mode"])
+
+            # the breakpoint in main() survives power off and reboot
+            await s.poweroff()
+            self.assertEqual(s.state, "off")
+            self.assertTrue(all(b.get("pending") for b in s.breakpoints.values()))
+            await s.restart(None)
+            self.assertTrue(await _until(stopped), s.state)
+            self.assertEqual(s.last_stop["frame"].get("file"), prof.boot_files[-1])
+            self.assertEqual(int(s.last_stop["frame"]["line"]), self.main_line)
+        finally:
+            await s.shutdown()
+
     async def _run(self):
         prof = detect_profile(self.src)
         self.assertIsNotNone(prof, f"{self.src} is not a supported kernel tree")
@@ -159,12 +210,14 @@ RV = os.environ.get("KSCOPE_XV6_RISCV")
                      "set KSCOPE_XV6 and install qemu-system-x86_64 + gdb")
 class Xv6X86BootTest(_Boot, unittest.TestCase):
     src = X86
+    early_stop, early_file, main_line = "loader", "bootasm.S", 21
 
 
 @unittest.skipUnless(RV and shutil.which("qemu-system-riscv64") and shutil.which("gdb-multiarch"),
                      "set KSCOPE_XV6_RISCV and install qemu-system-riscv64 + gdb-multiarch")
 class Xv6RiscvBootTest(_Boot, unittest.TestCase):
     src = RV
+    early_stop, early_file, main_line = "entry", "kernel/entry.S", 21
 
 
 if __name__ == "__main__":

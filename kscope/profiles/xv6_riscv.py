@@ -225,6 +225,72 @@ class Xv6RiscV(Xv6Base):
         return tf.get("epc"), ["The process resumes at trapframe->epc when it returns to user mode "
                                "(userret ends with sret)."]
 
+    # ------------------------------------------------------------ boot
+    BOOT_STAGES = [
+        {"id": "rom", "title": "Boot ROM", "file": None,
+         "text": "QEMU's reset code at 0x1000 runs first, in machine mode. It loads the hart id into a0 "
+                 "and the device-tree address into a1, then jumps to 0x80000000, where the kernel was loaded."},
+        {"id": "entry", "title": "entry.S", "file": "kernel/entry.S",
+         "text": "Machine mode, paging off. Each hart (CPU) gets its own 4 KB boot stack (stack0 + "
+                 "hartid*4096) and calls start()."},
+        {"id": "start", "title": "start()", "file": "kernel/start.c",
+         "text": "Still machine mode. start() hands traps and interrupts to supervisor mode, sets up the "
+                 "timer, puts main's address in mepc and executes mret, which 'returns' into main() in "
+                 "supervisor mode."},
+        {"id": "kernel", "title": "main()", "file": "kernel/main.c",
+         "text": "Supervisor mode. Hart 0 sets up the page allocator, the kernel page table (and turns on "
+                 "paging with satp), traps, devices and the first process; the other harts wait for it, "
+                 "then turn on paging themselves. All of them end in scheduler()."},
+    ]
+
+    boot_files = ["kernel/entry.S", "kernel/start.c", "kernel/main.c"]
+
+    def boot_stops(self):
+        stops = [{"id": "first", "label": "the first instruction (boot ROM)", "location": None}]
+        syms = self._syms_now()
+        if syms and "_entry" in syms.by_name:
+            stops.append({"id": "entry", "label": "the kernel entry (entry.S)", "location": "_entry"})
+        if syms and "start" in syms.by_name:
+            stops.append({"id": "start", "label": "start() (machine mode)", "location": "start"})
+        return stops + [{"id": "main", "label": "main()", "location": "main"}]
+
+    @staticmethod
+    def _r(regs, k):
+        try:
+            return int(regs[k].split()[0], 16)
+        except (KeyError, ValueError, AttributeError):
+            return None
+
+    def cpu_mode(self, regs):
+        priv, satp = self._r(regs, "priv"), self._r(regs, "satp")
+        if priv is None:
+            return None
+        name = {3: "Machine mode", 1: "Supervisor mode", 0: "User mode"}.get(priv, f"privilege {priv}")
+        paging = satp is not None and satp >> 60 == 8
+        text = {3: "The most privileged level: the firmware's mode. Paging is never used in machine mode.",
+                1: "The kernel's mode.", 0: "User code: it cannot touch privileged registers."}.get(priv, "")
+        if priv != 3:
+            text += " Paging " + ("on (Sv39)." if paging else "off: addresses are physical.")
+        flags = [("M", priv == 3, "machine mode"), ("S", priv == 1, "supervisor mode"),
+                 ("U", priv == 0, "user mode"), ("satp Sv39", paging, "paging enabled")]
+        return {"name": name, "bits": 64, "paging": paging and priv != 3, "text": text,
+                "flags": [{"name": n, "on": o, "what": w} for n, o, w in flags]}
+
+    def boot_stage(self, regs, funcs):
+        pc, priv = self._r(regs, "pc"), self._r(regs, "priv")
+        if pc is None or priv == 0:
+            return None
+        stage = None
+        if pc < self.kernbase:
+            stage = "rom"
+        elif priv == 3:
+            stage = "entry" if (funcs[:1] == ["_entry"] or not funcs) else ("start" if "start" in funcs else None)
+        elif "main" in funcs and "scheduler" not in funcs:
+            stage = "kernel"
+        if stage is None:
+            return None
+        return {"stages": self.BOOT_STAGES, "current": stage, "note": None}
+
     # ------------------------------------------------------------ crashes
     def explain_trap(self, scause: int, stval: int | None, root_pa: int | None, user: bool) -> dict:
         out: dict[str, Any] = {"trapno": scause, "name": scause_name(scause), "scause": scause}
