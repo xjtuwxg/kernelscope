@@ -2,12 +2,17 @@
 
 **See inside a teaching kernel while it runs.** kscope boots xv6 in QEMU and gives
 you a browser view of the live kernel: processes, CPUs, page tables, physical memory,
-locks, a system-call timeline, a source-level debugger, and a *crash doctor* that
-explains panics, page faults and triple faults.
+the file system, locks, a system-call timeline, a source-level debugger, and a *crash
+doctor* that explains panics, page faults and triple faults.
+
+It supports both common xv6 flavors:
+
+* **xv6-riscv** (MIT 6.1810 / 6.S081 and most xv6 courses)
+* **xv6 for x86-64** (the 64-bit port of xv6-public)
 
 ```
-cd xv6-public
-kscope            # builds, boots, prints http://localhost:8461/?token=...
+cd xv6-riscv      # or xv6-public
+kscope            # detects the kernel, builds, boots, prints http://localhost:8461/?token=...
 ```
 
 Students don't need to know gdb to use it. Underneath it is plain gdb + QEMU, so
@@ -17,12 +22,13 @@ anything gdb can do still works.
 
 | View | What it shows |
 |---|---|
-| **Overview** | Each CPU (running process or scheduler, `ncli`, interrupts on/off); a live process state machine; the process table with the wait channel each sleeping process is blocked on; physical memory usage; every spinlock with its holder and acquire call stack. Updates **while the kernel runs**. |
-| **CPU & Stack** | Backtrace with arguments and registers per CPU, with decoded `eflags`/`cr0`/`cs`/`cr3` and changes highlighted. A gdb expression box, plus a breakpoint list. |
-| **Page Tables** | The 4-level x86-64 tree of any process (or a CPU's live CR3), with PTE flags. A VA → PA translator showing the bit split and each level of the walk, and the exact level where a walk fails. |
+| **Overview** | Each CPU (running process or scheduler, interrupt-disable depth); a live process state machine; the process table with the wait channel each sleeping process is blocked on; physical memory usage; every spinlock with its holder (and, on x86, its acquire call stack). Updates **while the kernel runs**. |
+| **CPU & Stack** | Backtrace with arguments and registers per CPU. Control registers are decoded (`eflags`/`cr0`/`cr3` on x86; `sstatus`/`scause`/`satp` on RISC-V) and changes are highlighted. A gdb expression box (`proc->name` works on x86 too, even though `proc` is a per-CPU variable), plus a breakpoint list. |
+| **Page Tables** | The page-table tree of any process or a CPU's live root (x86-64 4-level, RISC-V Sv39), with PTE flags. A VA → PA translator showing the bit split and each level of the walk, and the exact level where a walk fails. |
 | **Physical Memory** | Every 4 KB frame colored by owner: free, page table, user page, kernel stack, per-CPU, and so on. Frames mapped by more than one PTE are highlighted, which is what dedup and copy-on-write produce. Hover for the owner; click to jump to the mapping. |
+| **File System** | The disk (fs.img) as a block map: boot, superblock, log, inodes, bitmap, and used/free data blocks, with hover to see which file owns a block. The directory tree; each inode's block pointers (direct, indirect, and double-indirect for large-file assignments) and contents. A consistency check flags bad block pointers, blocks claimed twice, and bitmap disagreements. Plus the kernel's caches: buffer cache in LRU order, inode cache, log, open-file table with the processes holding each file. |
 | **Timeline** | Opt-in tracing of system calls (strace-style, with return values), context switches (per-CPU lanes) and exceptions. |
-| **Crash** | On `panic()` the kernel is paused *before* it halts. You get the message, the line that triggered it, an explanation, held locks and the backtrace. Kernel page faults get CR2 decoding and a page walk; NULL pointers are called out. User processes killed by a fault are explained the same way. Triple faults show the faulting CPU and instruction. |
+| **Crash** | On `panic()` the kernel is paused *before* it halts. You get the message, the line that triggered it, an explanation, held locks and the backtrace. Kernel page faults are decoded (CR2 or scause/stval) with a page walk; NULL pointers are called out. User processes killed by a fault are explained the same way, including the C source line from the program's `.asm` listing. Triple faults (x86) show the faulting CPU and instruction. |
 
 Fields students add to `struct proc` (e.g. an alarm counter or trace mask) show up
 automatically as extra columns, because all layouts come from the kernel's DWARF
@@ -32,9 +38,13 @@ debug info.
 
 ### Option 1: pip / pipx (Linux, WSL2, macOS)
 
-Requires QEMU (`qemu-system-x86_64`), gdb with Python (or `gdb-multiarch`, or
-`x86_64-elf-gdb` from Homebrew), make, and an x86-64 cross compiler where your xv6
-Makefile expects one.
+Requires make, Python 3.9+, and what your course already uses to build xv6:
+
+* xv6-riscv: `qemu-system-riscv64`, a RISC-V cross compiler, and `gdb-multiarch`
+  (or `riscv64-unknown-elf-gdb`)
+* xv6 x86-64: `qemu-system-x86_64`, gdb with Python (or `gdb-multiarch`, or
+  `x86_64-elf-gdb` from Homebrew), and an x86-64 cross compiler where the Makefile
+  expects one
 
 ```
 pipx install git+https://github.com/<org>/kscope      # or: pip install .
@@ -43,7 +53,7 @@ cd xv6-public && kscope
 
 ### Option 2: Docker (any OS, including Apple Silicon)
 
-Everything (QEMU, toolchain, gdb, kscope) is in the image:
+Everything (QEMU, both cross toolchains, gdb, kscope) is in the image:
 
 ```
 docker build -t kscope .
@@ -78,7 +88,8 @@ devices (laptop, tablet) can open the link.
 ### Options
 
 ```
-kscope [DIR]                 xv6 source directory (default: .)
+kscope [DIR]                 kernel source directory (default: .); the kernel is detected
+  --lens NAME|FILE           apply an assignment lens (see below)
   --cpus N                   number of CPUs (default: the Makefile's)
   --stop-at-main             stop at the kernel's main()
   --no-build                 skip `make`
@@ -111,8 +122,12 @@ number to toggle a breakpoint; click the console to type into the xv6 shell.
   kernels are often corrupted.
 * **OS profiles** (`kscope/profiles/`) hold all kernel-specific knowledge: where
   the process table is, how to find each CPU's current process, how to read page
-  tables, what a panic message means. The web UI only knows general ideas
-  (CPU, process, address space, frame), so adding a kernel means adding a profile.
+  tables, what a panic message means. The two xv6 profiles share a base class and
+  a file-system decoder, and page-table formats are pluggable (`pagetables.py`).
+  The web UI only knows general ideas (CPU, process, address space, frame, block),
+  so adding a kernel means adding a profile.
+* **The file system** is read from fs.img directly (QEMU writes through to it) and
+  from the kernel's caches in RAM.
 
 ## Security
 
@@ -130,11 +145,46 @@ password:
 * The default bind address is `127.0.0.1`. Use `--tailscale` or an SSH tunnel to
   reach it from elsewhere, rather than `--host 0.0.0.0`.
 
+## Lenses: per-assignment presets
+
+A *lens* is a small TOML (Python 3.11+) or JSON file that course staff ship with an
+assignment, usually in `.kscope/lenses/` on the assignment branch. Students pick it
+from the **Lens** menu, or start with `kscope --lens hw3`. A lens can:
+
+* show a short guide and a checklist (ticked items are remembered in the browser),
+* choose which tabs are visible and which one opens first,
+* turn off views that would hand out the answer (for example the page-table tree
+  while students write `vmprint`, or syscall tracing while they write `trace`),
+* turn on tracing, set breakpoints, and show *watch* expressions at every stop,
+* add panic explanations for the mistakes this assignment invites.
+
+```toml
+title = "HW3: copy-on-write"
+description = "Shared frames show up pink in Physical Memory."
+tabs = ["overview", "cpu", "pagetable", "physmem", "timeline", "crash"]
+default_tab = "physmem"
+disable = ["pagetable.tree"]     # pagetable.tree, pagetable.translate, physmem.owners,
+                                 # timeline.syscalls|switches|traps, fs.contents, cpu.eval
+trace = ["traps"]
+breakpoints = ["sys_dedup"]      # best for functions that run on demand
+watch = ["kmem.freelist", "proc->name"]
+checklist = ["Fork, then find the shared frames", "Write: a page fault appears in the Timeline"]
+
+[[hints]]
+match = "^remap$"
+text = "Update the existing PTE instead of calling mappages() again."
+```
+
+`examples/lenses/` has complete examples for UIC CS 461 (xv6 x86-64, hw1–hw7) and
+MIT 6.1810 labs (xv6-riscv). `disable` is a nudge, not a lock: students run kscope
+on their own machines.
+
 ## For instructors
 
-* Panic explanations are a plain list of regex → text in
-  `kscope/profiles/xv6_x86_64.py` (`PANIC_HINTS`). Add the mistakes you see every
-  semester.
+* Lenses (above) are the main way to adapt kscope to an assignment.
+* Built-in panic explanations are a plain list of regex → text in each profile
+  (`PANIC_HINTS` in `kscope/profiles/xv6_*.py`). Add the mistakes you see every
+  semester, or put assignment-specific ones in a lens.
 * Nothing is changed in the kernel and no instrumentation is needed, so kscope
   works on any student branch.
 * It runs locally and sends nothing anywhere.
@@ -144,22 +194,19 @@ password:
 ```
 python3 -m venv .venv && .venv/bin/pip install -e .
 .venv/bin/python -m unittest discover -s tests -t .                       # unit tests
-KSCOPE_XV6=../xv6-public .venv/bin/python -m unittest tests.test_xv6_boot  # boots xv6
+KSCOPE_XV6=../xv6-public KSCOPE_XV6_RISCV=../xv6-riscv \
+  .venv/bin/python -m unittest tests.test_xv6_boot                         # boots both kernels
 ```
 
 The web UI is plain ES modules in `kscope/web/` with no build step.
 
 ## Roadmap
 
-* **Phase 2:** file system views (on-disk layout, inodes and indirect blocks, buffer
-  cache, log); a signal-delivery view of the user stack; per-assignment *lenses*
-  (preset views and breakpoints per homework); user-program symbols; record and
-  replay of sessions; an `xv6-riscv` profile (MIT 6.1810 and most other courses).
+* **Done in phase 2:** the file system view, the xv6-riscv profile, and lenses.
+* **Next:** a signal-delivery view of the user stack; user-program symbols (step
+  from the kernel into user code); record and replay of sessions.
 * **Phase 3:** a Linux profile (task tree, VMAs, slab, runqueues, modules; built on
   `scripts/gdb` and drgn).
-* **AI tutor (opt-in):** explanations grounded in the live kernel state kscope
-  already extracts, built around predict-then-observe exercises rather than
-  generating code.
 
 ## License
 
