@@ -1,0 +1,14 @@
+title = "Lab: system calls (trace)"
+profile = "xv6-riscv"
+description = """
+Syscall tracing is **off** in this lens: it would print what your `trace` must print.
+Break in `syscall()` and read the number from `p->trapframe->a7`."""
+tabs = ["overview", "cpu", "timeline", "crash"]
+default_tab = "cpu"
+disable = ["timeline.syscalls"]
+watch = ["myproc()->name", "myproc()->trapframe->a7", "myproc()->trapframe->a0"]
+checklist = [
+  "Type `syscall` into **break at** and run `echo hi`. Which register holds the system-call number, and which one the return value?",
+  "Step from `syscall()` into `sys_trace` and back.",
+  "Check that fork() copies the trace mask (extra column in the process table).",
+]

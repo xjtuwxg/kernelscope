@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from .xv6_riscv import Xv6RiscV
 from .xv6_x86_64 import Xv6X86_64
 
 PROFILES = {
     Xv6X86_64.name: Xv6X86_64,
+    Xv6RiscV.name: Xv6RiscV,
 }
 
 

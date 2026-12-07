@@ -1,0 +1,13 @@
+title = "HW2: page tables (vmprint)"
+profile = "xv6-x86_64"
+description = """
+Your `vmprint` must print the 4-level page table. The tree view is **off** so it does not
+print it for you, but you can translate single addresses to check your output, level by level."""
+tabs = ["overview", "cpu", "pagetable", "physmem", "crash"]
+default_tab = "pagetable"
+disable = ["pagetable.tree"]
+checklist = [
+  "Translate `0x0` and `0x1000` for `sh`: which level is missing for 0x0, and why?",
+  "Find the page whose PTE has no U bit just below the user stack. What is it for?",
+  "Compare one line of your vmprint output with the translator's PML4 → PDPT → PD → PT steps.",
+]

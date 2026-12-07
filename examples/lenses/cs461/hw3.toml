@@ -1,0 +1,23 @@
+title = "HW3: page table magic (dedup and copy-on-write)"
+profile = "xv6-x86_64"
+description = """
+Deduplicated or copy-on-write pages are physical frames mapped by more than one PTE. They show
+up **pink** in Physical Memory, with the processes and addresses that map them.
+A write to a write-protected COW page arrives as trap 14 with error code 7 (present, write, user)."""
+tabs = ["overview", "cpu", "pagetable", "physmem", "timeline", "crash"]
+default_tab = "physmem"
+trace = ["traps"]
+breakpoints = ["sys_dedup"]   # only runs when a test calls dedup()
+watch = ["kmem.freelist"]
+checklist = [
+  "Before `dedup()`: note the number of free and user frames.",
+  "After `dedup()`: shared (pink) frames appear and the free count goes up.",
+  "Write to a shared page: a page fault (trap 14, err 7) shows up in the Timeline.",
+  "After your handler runs, the writer has its own copy and the frame's reference count drops.",
+]
+[[hints]]
+match = "^remap$"
+text = "In COW/dedup you are updating an existing mapping: change the PTE in place (walkpgdir) instead of calling mappages() again."
+[[hints]]
+match = "^kfree$"
+text = "With shared frames, a page may only be freed when its reference count reaches zero. Check krelease() and the order of your decrements."

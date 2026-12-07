@@ -17,10 +17,11 @@ function walkView(walk) {
 
 function trapView(trap) {
   if (!trap) return null;
+  const label = trap.scause != null ? `scause ${trap.scause}` : `Trap ${trap.trapno}`;
   return h("div", { class: "card", style: "margin-top:10px" },
-    h("div", {}, h("b", {}, `Trap ${trap.trapno}: ${trap.name}`), trap.rip_sym ? h("span", { class: "muted" }, `  at ${trap.rip_sym}`) : null),
-    trap.err ? h("div", { class: "mono", style: "margin-top:4px" }, `error code ${trap.tf?.err ?? ""}: ${trap.err.text}`) : null,
-    trap.cr2 != null ? h("div", { class: "mono" }, `CR2 (faulting address) = ${hex(trap.cr2)}`) : null,
+    h("div", {}, h("b", {}, `${label}: ${trap.name}`), trap.pc_sym ? h("span", { class: "muted" }, `  at ${trap.pc_sym}`) : null),
+    trap.err ? h("div", { class: "mono", style: "margin-top:4px" }, `${trap.err.code != null ? `error code ${trap.err.code}: ` : ""}${trap.err.text}`) : null,
+    trap.addr != null ? h("div", { class: "mono" }, `${trap.addr_label || "faulting address"} = ${hex(trap.addr)}`) : null,
     trap.hint ? h("div", { class: "hint" }, trap.hint) : null,
     walkView(trap.walk));
 }
@@ -39,7 +40,7 @@ export function initCrash(root) {
         card.append(trapView(c.trap));
         if (c.held_locks?.length) {
           card.append(h("h3", {}, "Locks held at the time"));
-          for (const l of c.held_locks) card.append(h("div", { class: "mono", style: "font-size:12px" }, `${l.name} (CPU ${l.cpu ?? "?"}) acquired at ${l.pcs.map((p) => p.sym).join(" ← ")}`));
+          for (const l of c.held_locks) card.append(h("div", { class: "mono", style: "font-size:12px" }, `${l.name} (CPU ${l.cpu ?? "?"})${l.pcs.length ? " acquired at " + l.pcs.map((p) => p.sym).join(" ← ") : ""}`));
         }
         card.append(h("h3", {}, "Backtrace"));
         const bt = h("div", { class: "bt" });
@@ -74,9 +75,10 @@ export function initCrash(root) {
       root.append(h("h3", {}, "User-process faults (the kernel killed the process)"));
       for (const f of S.userFaults) {
         root.append(h("div", { class: "card", style: "margin-bottom:8px" },
-          h("div", {}, h("b", {}, `pid ${f.pid} (${f.name})`), ` on CPU ${f.cpu}: `, h("b", {}, f.trap?.name || "trap"), ` at user rip ${hex(f.rip)}`),
-          trapView(f.trap),
-          f.note ? h("div", { class: "muted", style: "margin-top:6px" }, f.note) : null));
+          h("div", {}, h("b", {}, `pid ${f.pid}${f.name ? ` (${f.name})` : ""}`), f.cpu != null ? ` on CPU ${f.cpu}: ` : ": ", h("b", {}, f.trap?.name || "trap"), ` at user pc ${hex(f.pc)}`),
+          f.source ? h("div", { style: "margin-top:6px" }, h("div", { class: "muted", style: "font-size:12px" }, `From ${f.source.file}:`),
+            h("pre", { class: "preview" }, [...f.source.source, f.source.insn ? `  → ${f.source.insn}` : "(pc not found in the listing; was the program rebuilt?)"].join("\n"))) : null,
+          trapView(f.trap)));
       }
     }
     if (!c && !S.userFaults.length) {

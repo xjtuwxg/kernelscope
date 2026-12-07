@@ -133,22 +133,54 @@ def _switch_group():
 
 
 # ---------------------------------------------------------------- traps
+# Break on the stubs for vectors 0-31 (exceptions) only: timer and device
+# interrupts (32+) go through the same trap() and would cost a stop each.
+# At the stub, the CPU has pushed [err,] rip, cs, rflags, rsp, ss.
+HW_ERRCODE = {8, 10, 11, 12, 13, 14, 17, 21, 29, 30}
 
-def _trap():
-    tf = int(gdb.parse_and_eval("(unsigned long)tf"))
-    trapno = read_u64(tf + TF_TRAPNO)
-    if trapno >= 32:  # hardware interrupts are too frequent to be useful
+
+def _vector(n):
+    def fn():
+        sp = reg("rsp")
+        base = sp + 8 if n in HW_ERRCODE else sp
+        err = read_u64(sp) if n in HW_ERRCODE else 0
+        rip, cs = read_u64(base), read_u64(base + 8)
+        emit("trap", trapno=n, err=err, rip=rip, user=bool(cs & 3), cr2=reg("cr2") if n == 14 else 0,
+             **proc_info(cur_proc()))
         return False
-    p = cur_proc()
-    emit("trap", trapno=trapno, err=read_u64(tf + TF_ERR), rip=read_u64(tf + TF_RIP),
-         user=bool(read_u64(tf + TF_CS) & 3), cr2=reg("cr2"), **proc_info(p))
-    return False
+    return fn
 
 
 def _trap_group():
-    return [TracePoint("trap", "traps", _trap)]
+    bps = []
+    for n in range(32):
+        try:
+            addr = int(gdb.parse_and_eval("(unsigned long)&vector%d" % n))
+        except gdb.error:
+            continue
+        bps.append(TracePoint("*0x%x" % addr, "traps", _vector(n)))
+    return bps
 
 
 TRACE_GROUPS["syscalls"] = _syscall_group
 TRACE_GROUPS["switches"] = _switch_group
 TRACE_GROUPS["traps"] = _trap_group
+
+
+# ---------------------------------------------------------------- $myproc() / $mycpu()
+# `proc` and `cpu` are __thread variables reached through %fs; gdb cannot read
+# thread-local storage on a bare-metal target. These functions do what the
+# kernel does: proc is at %fs:-8 and cpu at %fs:-16.
+
+class _PerCpu(gdb.Function):
+    def __init__(self, name, off, tname):
+        super().__init__(name)
+        self.off, self.tname = off, tname
+
+    def invoke(self):
+        ptr = gdb.lookup_type(self.tname).pointer()
+        return gdb.Value(read_u64(reg("fs_base") - self.off)).cast(ptr)
+
+
+_PerCpu("myproc", 8, "struct proc")
+_PerCpu("mycpu", 16, "struct cpu")

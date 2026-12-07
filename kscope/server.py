@@ -150,7 +150,15 @@ class Server:
                 va = int(va, 0) if isinstance(va, str) else int(va)
                 result = await asyncio.to_thread(s.translate, a.get("pid"), va, a.get("cr3"))
             elif cmd == "physmap":
-                result = await asyncio.to_thread(s.profile.physmap)
+                result = await asyncio.to_thread(s.physmap)
+            elif cmd == "fs_disk":
+                result = await asyncio.to_thread(s.fs_disk)
+            elif cmd == "fs_inode":
+                result = await asyncio.to_thread(s.fs_inode, int(a["inum"]))
+            elif cmd == "fs_memory":
+                result = await asyncio.to_thread(s.fs_memory)
+            elif cmd == "lens":
+                result = await s.set_lens(a.get("id") or None)
             elif cmd == "eval":
                 result = await s.evaluate(a["expr"], a.get("thread"), a.get("frame"))
             elif cmd == "restart":

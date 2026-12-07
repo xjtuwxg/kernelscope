@@ -1,0 +1,14 @@
+title = "HW4: device drivers (console and VGA)"
+profile = "xv6-x86_64"
+description = """
+Watch how `ioctl()` travels from the shell through the file layer to your driver.
+Every open file is listed in File System → open file table, with the processes that hold it."""
+tabs = ["overview", "cpu", "fs", "timeline", "crash"]
+default_tab = "timeline"
+trace = ["syscalls"]
+watch = ["devsw[1]"]
+checklist = [
+  "Run a program that calls `ioctl`; find the call and its return value in the Timeline.",
+  "Set a breakpoint in your ioctl handler and inspect `f->dev_payload` for stdout.",
+  "In File System → open files, check that two processes sharing stdout share one `struct file`.",
+]

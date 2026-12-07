@@ -1,0 +1,20 @@
+title = "Lab: copy-on-write fork"
+profile = "xv6-riscv"
+description = """
+After a COW fork, parent and child map the same frames read-only: they show up **pink**
+in Physical Memory. A write then traps with scause 15 (store page fault)."""
+tabs = ["overview", "cpu", "pagetable", "physmem", "timeline", "crash"]
+default_tab = "physmem"
+trace = ["traps"]
+watch = ["kmem.freelist"]
+checklist = [
+  "Fork: frames become shared (pink) and are mapped without W.",
+  "Write in the child: a store page fault (scause 15) shows up in the Timeline.",
+  "After the fault, each process has its own copy and the shared count drops.",
+]
+[[hints]]
+match = "remap"
+text = "In COW you change existing PTEs: clear or set PTE_W in place instead of mapping again."
+[[hints]]
+match = "^kfree$"
+text = "A shared frame may only be freed when its reference count reaches zero."

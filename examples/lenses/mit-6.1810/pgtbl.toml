@@ -1,0 +1,12 @@
+title = "Lab: page tables"
+profile = "xv6-riscv"
+description = """
+The tree view is **off** because the lab asks you to print the page table yourself.
+Translate single addresses to check your output: Sv39 has three levels (L2, L1, L0)."""
+tabs = ["overview", "cpu", "pagetable", "physmem", "crash"]
+default_tab = "pagetable"
+disable = ["pagetable.tree"]
+checklist = [
+  "Translate TRAMPOLINE (0x3ffffff000) and TRAPFRAME (0x3fffffe000) for `sh`. Which bits differ?",
+  "Find a user page whose PTE has no U bit. Why does it exist?",
+]

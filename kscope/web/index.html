@@ -22,6 +22,8 @@
     <label class="cpu-pick">CPU <select id="cpu-select"></select></label>
     <span class="sep"></span>
     <button id="restart" title="Rebuild and reboot">⟲ Rebuild &amp; reboot</button>
+    <span class="sep"></span>
+    <label class="cpu-pick" title="Assignment lens: presets from .kscope/lenses/">Lens <select id="lens-select"></select></label>
   </div>
   <div id="detail" class="muted"></div>
 </header>
@@ -54,6 +56,7 @@
       <button data-tab="cpu">CPU &amp; Stack</button>
       <button data-tab="pagetable">Page Tables</button>
       <button data-tab="physmem">Physical Memory</button>
+      <button data-tab="fs">File System</button>
       <button data-tab="timeline">Timeline</button>
       <button data-tab="crash" id="crash-tab">Crash</button>
     </nav>
@@ -61,6 +64,7 @@
     <div id="tab-cpu" class="tab"></div>
     <div id="tab-pagetable" class="tab"></div>
     <div id="tab-physmem" class="tab"></div>
+    <div id="tab-fs" class="tab"></div>
     <div id="tab-timeline" class="tab"></div>
     <div id="tab-crash" class="tab"></div>
   </section>

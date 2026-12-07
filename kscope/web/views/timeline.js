@@ -1,5 +1,5 @@
 // Timeline: per-CPU lanes (which process ran where) + an strace-like event log.
-import { S, on, call, h, toast } from "../core.js";
+import { S, on, call, h, toast, featureOff, isRiscv } from "../core.js";
 
 const GROUP_INFO = {
   syscalls: "every system call with arguments and return value",
@@ -36,7 +36,8 @@ export function initTimeline(root) {
     toggles.append(h("b", {}, "Trace:"));
     for (const g of S.traceAvailable) {
       const on_ = S.trace.includes(g);
-      toggles.append(h("button", { class: on_ ? "on" : "", title: GROUP_INFO[g] || "", onclick: async () => {
+      const off = featureOff(`timeline.${g}`);
+      toggles.append(h("button", { class: on_ ? "on" : "", disabled: off && !on_, title: off ? "turned off by the current lens" : GROUP_INFO[g] || "", onclick: async () => {
         try { await call("trace", { group: g, on: !on_ }); } catch (e) { toast(e.message, true); }
       } }, `${on_ ? "■" : "□"} ${g}`));
     }
@@ -61,7 +62,9 @@ export function initTimeline(root) {
           text: e.direction === "in" ? `→ scheduled on CPU ${e.cpu}` : `← leaves CPU ${e.cpu} (${(e.state || "").toLowerCase()})` });
       } else if (e.kind === "trap") {
         lines.push({ kind: "trap", t, cpu: e.cpu, pid: e.pid, name: e.name, who,
-          text: `trap ${e.trapno} err ${e.err} rip 0x${(e.rip ?? 0).toString(16)} cr2 0x${(e.cr2 ?? 0).toString(16)} ${e.user ? "(user)" : "(kernel)"}` });
+          text: isRiscv()
+            ? `scause ${e.trapno} sepc 0x${(e.rip ?? 0).toString(16)} stval 0x${(e.cr2 ?? 0).toString(16)} ${e.user ? "(user)" : "(kernel)"}`
+            : `trap ${e.trapno} err ${e.err} rip 0x${(e.rip ?? 0).toString(16)} cr2 0x${(e.cr2 ?? 0).toString(16)} ${e.user ? "(user)" : "(kernel)"}` });
       } else if (e.kind === "trace-error") {
         lines.push({ kind: "trap", t, cpu: e.cpu, who: "", text: `trace error in ${e.group}: ${e.error}` });
       }
@@ -134,6 +137,7 @@ export function initTimeline(root) {
   }
 
   on("trace", renderToggles);
+  on("lens", renderToggles);
   on("hello", renderToggles);
   on("events-reset", () => { lines.length = 0; pendingByPid.clear(); t0 = null; ingest(S.events); renderList(true); });
   on("events", (evs) => { ingest(evs); renderList(); });

@@ -1,0 +1,11 @@
+title = "Lab: file system (large files)"
+profile = "xv6-riscv"
+description = """
+Open a file in File System to see its direct, indirect and double-indirect blocks.
+The consistency check flags bad block pointers and bitmap disagreements."""
+tabs = ["overview", "cpu", "fs", "crash"]
+default_tab = "fs"
+checklist = [
+  "After `bigfile`, the file's double-indirect block lists its indirect blocks.",
+  "No consistency problems are reported.",
+]

@@ -141,3 +141,101 @@ class JsonTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Sv39Test(unittest.TestCase):
+    """RISC-V Sv39 walks on RAM that starts at 0x80000000, like QEMU virt."""
+
+    def setUp(self):
+        from kscope.profiles import pagetables as pt
+        self.pt = pt
+        self.ram = FakeRAM(1 << 22)
+        base = 0x80000000
+        pte = lambda pa, flags: ((pa >> 12) << 10) | flags
+        V, R, W, X, U = 1, 2, 4, 8, 16
+        off = lambda pa: pa - base
+        self.ram.put64(off(0x80010000) + 0 * 8, pte(0x80011000, V))            # L2[0] -> L1
+        self.ram.put64(off(0x80011000) + 0 * 8, pte(0x80012000, V))            # L1[0] -> L0
+        self.ram.put64(off(0x80012000) + 1 * 8, pte(0x80020000, V | R | X | U))  # va 0x1000: r-x user
+        self.ram.put64(off(0x80011000) + 1 * 8, pte(0x80200000, V | R | W))    # va 0x200000: 2 MB megapage
+        self.mem = PhysMem(self.ram.f.name, self.ram.size, base=base)
+
+    def tearDown(self):
+        self.mem.close()
+        self.ram.close()
+
+    def test_leaf_and_perms(self):
+        w = self.pt.translate(self.pt.Sv39(), self.mem, 0x80010000, 0x1abc)
+        self.assertTrue(w["ok"])
+        self.assertEqual(w["pa"], 0x80020abc)
+        self.assertEqual(w["perms"]["text"], "r-x, user-accessible")
+        self.assertEqual([s["level"] for s in w["steps"]], ["L2", "L1", "L0"])
+
+    def test_megapage(self):
+        w = self.pt.translate(self.pt.Sv39(), self.mem, 0x80010000, 0x212345)
+        self.assertTrue(w["ok"])
+        self.assertEqual(w["page_size"], 2 << 20)
+        self.assertEqual(w["pa"], 0x80212345)
+
+    def test_not_valid(self):
+        w = self.pt.translate(self.pt.Sv39(), self.mem, 0x80010000, 0x2000)
+        self.assertFalse(w["ok"])
+        self.assertIn("L0[2] is not present (V=0)", w["fault"])
+
+    def test_ram_base_bounds(self):
+        with self.assertRaises(BadAddress):
+            self.mem.u64(0x1000)  # below RAM
+
+
+class DefinesTest(unittest.TestCase):
+    def test_expressions(self):
+        from kscope.profiles.xv6_common import parse_defines
+        with tempfile.NamedTemporaryFile("w", suffix=".h", delete=False) as f:
+            f.write("#define KERNBASE 0x80000000L\n#define PHYSTOP (KERNBASE + 128*1024*1024)\n"
+                    "#define BSIZE 1024  // block size\n#define NINDIRECT (BSIZE / sizeof(uint))\n"
+                    "#define PX(level, va) ((va) >> 12)\n")
+        try:
+            d = parse_defines([f.name])
+        finally:
+            os.unlink(f.name)
+        self.assertEqual(d["KERNBASE"], 0x80000000)
+        self.assertEqual(d["PHYSTOP"], 0x88000000)
+        self.assertEqual(d["BSIZE"], 1024)
+        self.assertNotIn("NINDIRECT", d)  # sizeof() is not evaluated
+        self.assertNotIn("PX", d)
+
+
+class LensTest(unittest.TestCase):
+    def _write(self, text, suffix=".json"):
+        f = tempfile.NamedTemporaryFile("w", suffix=suffix, delete=False)
+        f.write(text)
+        f.close()
+        self.addCleanup(os.unlink, f.name)
+        return f.name
+
+    def test_valid_json(self):
+        from kscope.lens import load_lens
+        p = self._write('{"title": "HW3", "tabs": ["overview", "physmem"], "disable": ["pagetable.tree"],'
+                        ' "trace": ["traps"], "hints": [{"match": "^remap$", "text": "update the PTE"}]}')
+        lens = load_lens(p)
+        self.assertEqual(lens.title, "HW3")
+        self.assertTrue(lens.disabled("pagetable.tree"))
+
+    def test_rejects_mistakes(self):
+        from kscope.lens import LensError, load_lens
+        for bad in ('{"tabz": []}', '{"disable": ["everything"]}', '{"tabs": ["nope"]}',
+                    '{"trace": ["ftrace"]}', '{"hints": [{"match": "("}]}', '{"watch": ["$_shell(\\"id\\")"]}'):
+            with self.assertRaises(LensError, msg=bad):
+                load_lens(self._write(bad))
+
+    def test_bundled_examples_load(self):
+        import glob
+        from kscope.lens import load_lens
+        try:
+            import tomllib  # noqa: F401
+        except ImportError:
+            self.skipTest("TOML needs Python 3.11+")
+        paths = glob.glob(os.path.join(os.path.dirname(__file__), "..", "examples", "lenses", "*", "*.toml"))
+        self.assertGreater(len(paths), 5)
+        for p in paths:
+            load_lens(p)

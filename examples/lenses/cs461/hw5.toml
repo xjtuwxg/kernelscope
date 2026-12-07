@@ -1,0 +1,16 @@
+title = "HW5: signals"
+profile = "xv6-x86_64"
+description = """
+To run a user-space handler, the kernel rewrites the trap frame so that returning to user
+mode lands in the handler, and saves the old frame on the user stack for `sigret`.
+Fields you add to struct proc (alarm time, handlers) appear as extra columns in the process table."""
+tabs = ["overview", "cpu", "pagetable", "timeline", "crash"]
+default_tab = "overview"
+trace = ["syscalls", "traps"]
+watch = ["proc->tf->rip", "proc->tf->rsp"]
+checklist = [
+  "Break where you deliver a signal; compare `tf->rip` before and after you redirect it.",
+  "Translate the saved user stack address in Page Tables: it must be mapped and writable.",
+  "After `sigret`, the Watch box should show the original rip and rsp again.",
+  "Press Ctrl-C in the console and follow SIGINT from the console driver to the process.",
+]

@@ -18,12 +18,13 @@ from . import __version__
 from .profiles import PROFILES, detect_profile
 
 
-def _check_tools(gdb: str | None) -> list[str]:
+def _check_tools(prof_cls, gdb: str | None) -> list[str]:
     missing = []
-    if not shutil.which("qemu-system-x86_64"):
-        missing.append("qemu-system-x86_64 (install QEMU)")
-    if not (gdb or shutil.which("gdb") or shutil.which("gdb-multiarch")):
-        missing.append("gdb (with Python support)")
+    qemu = "qemu-system-riscv64" if "riscv" in prof_cls.name else "qemu-system-x86_64"
+    if not shutil.which(qemu):
+        missing.append(f"{qemu} (install QEMU)")
+    if not (gdb or any(shutil.which(c) for c in prof_cls.gdb_candidates)):
+        missing.append("a gdb with Python support: " + " or ".join(prof_cls.gdb_candidates))
     if not shutil.which("make"):
         missing.append("make")
     return missing
@@ -77,14 +78,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-build", action="store_true", help="do not run make first")
     ap.add_argument("--no-browser", action="store_true", help="do not open a browser")
     ap.add_argument("--stop-at-main", action="store_true", help="stop at the kernel's main()")
-    ap.add_argument("--gdb", help="gdb binary to use (default: gdb or gdb-multiarch)")
+    ap.add_argument("--gdb", help="gdb binary to use (default: depends on the kernel's architecture)")
+    ap.add_argument("--lens", help="assignment lens: a name from .kscope/lenses/ or a path to a "
+                                   ".toml/.json file")
     ap.add_argument("--version", action="version", version=f"kscope {__version__}")
     args = ap.parse_args(argv)
 
     target, src = args.target, args.dir
     profile_name = args.profile
     if src is None:
-        if target in PROFILES or target == "xv6":
+        if target in PROFILES or target in ("xv6", "xv6-riscv", "riscv"):
             profile_name = profile_name or target
             src = "."
         else:
@@ -93,10 +96,8 @@ def main(argv: list[str] | None = None) -> int:
         profile_name = profile_name or target
     src = os.path.abspath(src)
 
-    missing = _check_tools(args.gdb)
-    if missing:
-        print("kscope: missing required tools:\n  - " + "\n  - ".join(missing), file=sys.stderr)
-        return 2
+    if profile_name == "riscv":
+        profile_name = "xv6-riscv"
     prof_cls = PROFILES.get(profile_name) if profile_name and profile_name != "xv6" else detect_profile(src)
     if prof_cls is None:
         print(f"kscope: {src} does not look like a supported kernel tree "
@@ -108,9 +109,21 @@ def main(argv: list[str] | None = None) -> int:
     from .server import Server
     from .session import Session
 
+    missing = _check_tools(prof_cls, args.gdb)
+    if missing:
+        print("kscope: missing required tools:\n  - " + "\n  - ".join(missing), file=sys.stderr)
+        return 2
+    from .lens import LensError, resolve
     profile = prof_cls(src)
+    lens = None
+    if args.lens:
+        try:
+            lens = resolve(src, args.lens)
+        except LensError as e:
+            print(f"kscope: {e}", file=sys.stderr)
+            return 2
     session = Session(profile, cpus=args.cpus, build=not args.no_build, gdb=args.gdb,
-                      stop_at_start=args.stop_at_main)
+                      stop_at_start=args.stop_at_main, lens=lens)
     server = Server(session, token=args.token)
     ts_ip, ts_dns = _tailscale_info() if args.tailscale else (None, None)
     if args.tailscale and not ts_ip:

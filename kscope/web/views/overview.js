@@ -1,5 +1,5 @@
 // Overview: CPUs, the process state machine (live), process table, memory, locks.
-import { S, on, emit, h, hex, stateBadge } from "../core.js";
+import { S, on, emit, call, h, hex, stateBadge, isRiscv } from "../core.js";
 
 const NODES = {
   UNUSED: [10, 95], EMBRYO: [180, 95], RUNNABLE: [320, 22], RUNNING: [520, 22], SLEEPING: [420, 168], ZOMBIE: [610, 168],
@@ -50,14 +50,15 @@ function fsm(procs) {
     svg.append(el("text", { x: lx, y: ly, class: "elabel", "text-anchor": "middle" }, label));
   }
   const by = {};
-  for (const p of procs) (by[p.state] ||= []).push(p);
+  for (const p of procs) (by[p.state === "USED" ? "EMBRYO" : p.state] ||= []).push(p);
+  const labelOf = (s) => s === "EMBRYO" && (S.profile?.states || []).includes("USED") ? "USED" : s;
   for (const [s, [x, y]] of Object.entries(NODES)) {
     const g = el("g", { class: "node" });
     const n = (by[s] || []).length;
     const rect = el("rect", { x, y, width: W, height: HH, rx: 7 });
     if (n) rect.setAttribute("style", `stroke: var(--s-${s.toLowerCase()}); stroke-width: 2.2`);
     g.append(rect);
-    g.append(el("text", { x: x + W / 2, y: y + 16, "text-anchor": "middle" }, s));
+    g.append(el("text", { x: x + W / 2, y: y + 16, "text-anchor": "middle" }, labelOf(s)));
     if (s !== "UNUSED") g.append(el("text", { x: x + W / 2, y: y + 30, "text-anchor": "middle", class: "cnt" }, n === 1 ? "1 process" : `${n} processes`));
     else g.append(el("text", { x: x + W / 2, y: y + 30, "text-anchor": "middle", class: "cnt" }, "free slots"));
     const names = (by[s] || []).slice(0, 4).map((p) => `${p.name}(${p.pid})`).join(" ");
@@ -65,6 +66,38 @@ function fsm(procs) {
     svg.append(g);
   }
   return svg;
+}
+
+function guide() {
+  const L = S.lens;
+  const card = h("div", { class: "card guide" });
+  card.append(h("div", { class: "row" }, h("b", {}, L.title), h("span", { class: "muted" }, "lens"), h("span", { class: "grow" }),
+    h("button", { class: "small", onclick: () => call("lens", { id: null }) }, "turn off")));
+  if (L.description) card.append(h("div", { class: "lens-desc", html: mdLite(L.description) }));
+  if (L.checklist?.length) {
+    const ul = h("div", { class: "checklist" });
+    L.checklist.forEach((item, i) => {
+      const key = `kscope-lens-${L.id}-${i}`;
+      const cb = h("input", { type: "checkbox", onchange: () => localStorage.setItem(key, cb.checked ? "1" : "") });
+      cb.checked = !!localStorage.getItem(key);
+      ul.append(h("label", {}, cb, h("span", { html: mdLite(item) })));
+    });
+    card.append(ul);
+  }
+  const extras = [];
+  if (L.disable?.length) extras.push(`turned off: ${L.disable.map((f) => S.features[f] || f).join(", ")}`);
+  if (L.breakpoints?.length) extras.push(`breakpoints: ${L.breakpoints.join(", ")}`);
+  if (L.trace?.length) extras.push(`tracing: ${L.trace.join(", ")}`);
+  if (L.watch?.length) extras.push(`watching: ${L.watch.join(", ")}`);
+  if (extras.length) card.append(h("div", { class: "muted", style: "font-size:12px; margin-top:6px" }, extras.join(" · ")));
+  for (const n of S.lensNotes || []) card.append(h("div", { style: "font-size:12px; color: var(--warn)" }, "⚠ " + n));
+  return card;
+}
+
+// tiny, safe markdown: escape everything, then `code`, **bold**, and line breaks
+function mdLite(s) {
+  return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]))
+    .replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>").replace(/\n\n/g, "<br><br>");
 }
 
 export function initOverview(root) {
@@ -78,6 +111,7 @@ export function initOverview(root) {
     const live = snap.live ? h("span", { class: "live-dot" }, "● live: read from guest RAM while the kernel runs") :
       h("span", { class: "muted" }, "kernel paused");
 
+    if (S.lens) root.append(guide());
     // CPUs
     root.append(h("h3", {}, "CPUs ", live));
     const cards = h("div", { class: "cards" });
@@ -90,7 +124,7 @@ export function initOverview(root) {
         h("div", { class: "kv", style: "margin-top:6px" },
           h("span", {}, "running"), h("span", {}, p ? `${p.name} (pid ${p.pid})` : "no process: in scheduler()"),
           where ? [h("span", {}, "at"), h("span", { class: "mono" }, where)] : null,
-          h("span", {}, "ncli / intena"), h("span", { class: "mono" }, `${c.ncli} / ${c.intena ? "IF on" : "IF off"}`),
+          h("span", {}, isRiscv() ? "noff / intena" : "ncli / intena"), h("span", { class: "mono" }, `${c.ncli ?? "?"} / ${c.intena ? "on" : "off"}`),
         )));
     }
     root.append(cards);
@@ -147,5 +181,6 @@ export function initOverview(root) {
   on("stopped", render);
   on("cpu-selected", render);
   on("select-pid", (pid) => { selectedPid = pid; });
+  on("lens", render);
   render();
 }

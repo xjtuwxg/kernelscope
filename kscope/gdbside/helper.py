@@ -176,6 +176,25 @@ def read_u64(addr):
     return int.from_bytes(bytes(mem), "little")
 
 
+# Set by `kscope-pause`. gdb can drop -exec-interrupt while it is auto-continuing
+# from a trace point, so when the kernel is busy with traced events, the next
+# trace point stops instead of continuing.
+PAUSE = [False]
+
+
+class PauseCommand(gdb.Command):
+    """kscope-pause on|off: stop at the next trace point."""
+
+    def __init__(self):
+        super().__init__("kscope-pause", gdb.COMMAND_RUNNING)
+
+    def invoke(self, arg, from_tty):
+        PAUSE[0] = arg.strip() != "off"
+
+
+PauseCommand()
+
+
 class TracePoint(gdb.Breakpoint):
     """A breakpoint that calls ``fn()`` and never stops the target
     (unless ``fn`` returns True)."""
@@ -187,6 +206,9 @@ class TracePoint(gdb.Breakpoint):
         self.fn = fn
 
     def stop(self):
+        if PAUSE[0]:
+            PAUSE[0] = False
+            return True
         try:
             return bool(self.fn())
         except Exception as e:  # a bad read must not freeze the kernel

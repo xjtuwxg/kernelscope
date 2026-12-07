@@ -62,8 +62,9 @@ export function initPhysMem(root) {
     }
     info.textContent = compact
       ? `Showing the ${cells.length} frames allocated at run time (kalloc), in physical address order, one square per 4 KB frame. Free frames, the low 1 MB, and the kernel image are hidden.`
-      : `${data.npages} frames × 4 KB = ${(data.npages * 4 / 1024).toFixed(0)} MB (0 … PHYSTOP). One square = one frame; each row of ${COLS} frames = 1 MB. "Used" frames cluster at the end because kinit1() frees pages from low to high and kalloc() pops the most recently freed (highest) page first.`;
+      : `${data.npages} frames × 4 KB = ${(data.npages * 4 / 1024).toFixed(0)} MB (${hex(data.base || 0)} … PHYSTOP). One square = one frame; each row of ${COLS} frames = 1 MB. "Used" frames cluster at the end because kinit1() frees pages from low to high and kalloc() pops the most recently freed (highest) page first.`;
     renderShared();
+    if (data.owners_hidden) detail.prepend(h("div", { class: "hint" }, "Frame owners are hidden by the current lens."));
   }
 
   function renderShared() {
@@ -73,7 +74,7 @@ export function initPhysMem(root) {
     detail.append(h("h3", {}, `Frames mapped by more than one PTE (${shared.length})`));
     const t = h("table", {}, h("tr", {}, ["Frame (PA)", "Refs", "Mapped by"].map((c) => h("th", {}, c))));
     for (const [pfn, n] of shared.slice(0, 200)) {
-      t.append(h("tr", {}, h("td", { class: "mono" }, hex(Number(pfn) * 4096)), h("td", {}, n),
+      t.append(h("tr", {}, h("td", { class: "mono" }, hex((data.base || 0) + Number(pfn) * 4096)), h("td", {}, n),
         h("td", { class: "mono", style: "font-size:11.5px" }, (data.owners[pfn] || []).join("; "))));
     }
     detail.append(t);
@@ -90,7 +91,7 @@ export function initPhysMem(root) {
     if (x < 0 || x >= cols || pfn == null) return tooltip(e, null);
     const kind = data.kinds[bytes[pfn]];
     const owners = data.owners[pfn] || [];
-    tooltip(e, `frame ${pfn}  pa ${hex(pfn * 4096)}\n${kind}${owners.length ? "\n" + owners.join("\n") : ""}${data.refs?.[pfn] ? `\nshared: ${data.refs[pfn]} PTEs map this frame` : ""}`);
+    tooltip(e, `frame ${pfn}  pa ${hex((data.base || 0) + pfn * 4096)}\n${kind}${owners.length ? "\n" + owners.join("\n") : ""}${data.refs?.[pfn] ? `\nshared: ${data.refs[pfn]} PTEs map this frame` : ""}`);
   });
   canvas.addEventListener("mouseleave", (e) => tooltip(e, null));
   canvas.addEventListener("click", (e) => {

@@ -4,7 +4,11 @@ export const S = {
   state: "connecting", detail: "", profile: null, files: [], stop: null, snapshot: null,
   crash: null, events: [], breakpoints: [], trace: [], traceAvailable: [], syscallNames: {},
   userFaults: [], selectedCpu: 0, prevRegs: {},
+  lens: null, lensAvailable: [], lensNotes: [], features: {},
 };
+
+export const featureOff = (f) => !!S.lens?.disable?.includes(f);
+export const isRiscv = () => (S.profile?.name || "").includes("riscv");
 
 const listeners = {};
 export function on(type, fn) { (listeners[type] ||= []).push(fn); }
@@ -45,7 +49,9 @@ function handle(m) {
         profile: m.profile, state: m.state, files: m.files, stop: m.stop, snapshot: m.snapshot,
         crash: m.crash, events: m.events || [], breakpoints: m.breakpoints || [], trace: m.trace || [],
         traceAvailable: m.trace_available || [], syscallNames: m.syscall_names || {},
+        lens: m.lens, lensAvailable: m.available || [], lensNotes: m.notes || [], features: m.features || {},
       });
+      emit("lens");
       emit("hello", m);
       emit("state"); emit("stopped"); emit("snapshot"); emit("crash"); emit("events-reset"); emit("breakpoints"); emit("trace");
       break;
@@ -75,6 +81,10 @@ function handle(m) {
     }
     case "breakpoints": S.breakpoints = m.list; emit("breakpoints"); break;
     case "trace": S.trace = m.groups; emit("trace"); break;
+    case "lens":
+      Object.assign(S, { lens: m.lens, lensAvailable: m.available || [], lensNotes: m.notes || [], features: m.features || S.features });
+      emit("lens");
+      break;
   }
 }
 

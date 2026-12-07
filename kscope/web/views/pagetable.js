@@ -1,7 +1,8 @@
 // Page Tables: 4-level x86-64 tree for any process, plus a step-by-step VA -> PA translator.
-import { S, on, call, h, hex, flags, toast } from "../core.js";
+import { S, on, call, h, hex, flags, toast, featureOff } from "../core.js";
 
-const LEVEL_SPAN = [1n << 39n, 1n << 30n, 1n << 21n, 1n << 12n];
+const shifts = () => S.profile?.pt_shifts || [39, 30, 21, 12];
+const userTop = () => 1n << BigInt((S.profile?.va_bits || 48) - 1);
 
 export function initPageTable(root) {
   let source = null; // {pid} or {cr3, label}
@@ -27,8 +28,9 @@ export function initPageTable(root) {
     for (const p of (S.snapshot?.procs || []).filter((p) => !p.error && p.pgdir).sort((a, b) => a.pid - b.pid)) {
       opts.push([JSON.stringify({ pid: p.pid }), `pid ${p.pid}: ${p.name} (${p.state.toLowerCase()})`]);
     }
+    const reg = S.profile?.name?.includes("riscv") ? "satp" : "CR3";
     for (const t of S.stop?.threads || []) {
-      if (t.regs?.cr3) opts.push([JSON.stringify({ cr3: t.regs.cr3, label: `CPU ${t.cpu} CR3` }), `CPU ${t.cpu}: live CR3 (${t.regs.cr3})`]);
+      if (t.pt_root != null) opts.push([JSON.stringify({ root: t.pt_root }), `CPU ${t.cpu}: live ${reg} (${t.reg_notes?.[reg.toLowerCase()] || hex(t.pt_root)})`]);
     }
     const cur = sel.value;
     sel.innerHTML = "";
@@ -38,11 +40,13 @@ export function initPageTable(root) {
     else if (opts.length) { sel.value = opts[0][0]; if (!source) { source = JSON.parse(opts[0][0]); load(); } }
   }
 
+  const rootArgs = () => source.pid != null ? { pid: source.pid } : { cr3: Number(BigInt(source.root)) };
+
   async function load() {
     if (!source) return;
     try {
-      const args = source.pid != null ? { pid: source.pid } : { cr3: Number(BigInt(source.cr3) & 0x000ffffffffff000n) };
-      tree = await call("pagetable", args); error = null;
+      if (featureOff("pagetable.tree")) { tree = null; error = null; renderTree(); if (vaText) translate(vaText, true); return; }
+      tree = await call("pagetable", rootArgs()); error = null;
     } catch (e) { tree = null; error = e.message; }
     renderTree();
     if (vaText) translate(vaText, true);
@@ -50,7 +54,7 @@ export function initPageTable(root) {
 
   function vaRange(node, lvl) {
     const lo = BigInt(node.va);
-    const hi = lo + LEVEL_SPAN[lvl] - 1n;
+    const hi = lo + (1n << BigInt(shifts()[lvl])) - 1n;
     return `${hex(lo)}–${hex(hi)}`;
   }
 
@@ -83,25 +87,25 @@ export function initPageTable(root) {
 
   function renderTree() {
     treeBox.innerHTML = "";
+    if (featureOff("pagetable.tree")) { treeBox.append(h("div", { class: "hint" }, `The page-table tree is turned off by the '${S.lens.title}' lens. You can still translate single addresses.`)); return; }
     if (error) { treeBox.append(h("div", { class: "result-bad" }, error)); return; }
     if (!tree) { treeBox.append(h("div", { class: "empty" }, "Select an address space.")); return; }
     const userLeaves = [];
-    const collect = (n, lvl) => { if (n.leaf) { if (lvl === 3 && BigInt(n.va) < 0x800000000000n) userLeaves.push(n); } else (n.children || []).forEach((c) => collect(c, lvl + 1)); };
+    const last = tree.levels.length - 1;
+    const collect = (n, lvl) => { if (n.leaf) { if (lvl === last && BigInt(n.va) < userTop() && /\bU\b/.test(n.flags)) userLeaves.push(n); } else (n.children || []).forEach((c) => collect(c, lvl + 1)); };
     tree.entries.forEach((e) => collect(e, 0));
     treeBox.append(h("div", { class: "muted", style: "margin-bottom:6px" },
-      `root (CR3) = ${hex(tree.root)} · ${userLeaves.length} user pages mapped · ${tree.leaves} leaf mappings in total`));
+      `${tree.format} · root = ${hex(tree.root)} · ${userLeaves.length} user pages mapped · ${tree.leaves} leaf mappings in total`));
     for (const e of tree.entries) treeBox.append(renderNode(e, 0));
   }
 
   function bitsDiagram(va) {
     const v = BigInt(va);
+    const sh = shifts(), lv = S.profile?.pt_levels || ["PML4", "PDPT", "PD", "PT"], vb = S.profile?.va_bits || 48;
     const part = (shift, bits) => (v >> BigInt(shift)) & ((1n << BigInt(bits)) - 1n);
-    const cells = [
-      ["sign", (v >> 48n).toString(16), "vb-s", "bits 63–48"],
-      ["PML4", part(39, 9), "vb-0", "47–39"], ["PDPT", part(30, 9), "vb-1", "38–30"],
-      ["PD", part(21, 9), "vb-2", "29–21"], ["PT", part(12, 9), "vb-3", "20–12"],
-      ["offset", "0x" + part(0, 12).toString(16), "vb-4", "11–0"],
-    ];
+    const cells = [["sign", (v >> BigInt(vb)).toString(16), "vb-s", `bits 63–${vb}`]];
+    sh.forEach((s, i) => cells.push([lv[i], part(s, 9), `vb-${i}`, `${s + 8}–${s}`]));
+    cells.push(["offset", "0x" + part(0, 12).toString(16), "vb-4", "11–0"]);
     return h("div", { class: "va-bits" }, cells.map(([n, val, cls, bits]) =>
       h("div", { class: cls, style: n === "sign" ? "flex:0.8" : "flex:1" }, h("small", {}, `${n} · ${bits}`), String(val))));
   }
@@ -110,11 +114,11 @@ export function initPageTable(root) {
     text = (text || "").trim();
     if (!text || !source) return;
     vaText = text;
+    if (featureOff("pagetable.translate")) { walkBox.innerHTML = ""; walkBox.append(h("div", { class: "hint" }, `The translator is turned off by the '${S.lens.title}' lens.`)); return; }
     let va;
     try { va = BigInt(text.startsWith("0x") ? text : "0x" + text); } catch { toast("not a hex address", true); return; }
     try {
-      const args = source.pid != null ? { pid: source.pid } : { cr3: Number(BigInt(source.cr3) & 0x000ffffffffff000n) };
-      walk = await call("translate", { ...args, va: hex(va) });
+      walk = await call("translate", { ...rootArgs(), va: hex(va) });
     } catch (e) { if (!quiet) toast(e.message, true); return; }
     renderWalk();
   }
@@ -145,6 +149,7 @@ export function initPageTable(root) {
   on("select-pid", (pid) => { source = { pid }; options(); sel.value = JSON.stringify(source); load(); });
   on("translate", ({ pid, va }) => { if (pid != null) { source = { pid }; options(); sel.value = JSON.stringify(source); } vaInput.value = va; load().then(() => translate(va)); });
   on("tab", (t) => { if (t === "pagetable") { options(); if (!tree) load(); } });
+  on("lens", () => { if (source) load(); });
   on("reset", () => { source = null; tree = null; walk = null; renderTree(); renderWalk(); });
   renderTree();
 }

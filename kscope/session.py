@@ -16,15 +16,13 @@ import tempfile
 import time
 from typing import Any, Awaitable, Callable
 
+from . import lens as lensmod
 from .memview import BadAddress, Layout, PhysMem
 from .mi import GdbMI, MIError
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GDBSIDE = os.path.join(HERE, "gdbside")
 
-REG_NAMES = ["rip", "rsp", "rbp", "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10",
-             "r11", "r12", "r13", "r14", "r15", "eflags", "cs", "ss", "fs_base", "gs_base",
-             "cr0", "cr2", "cr3", "cr4", "efer"]
 
 
 def _die_with_parent() -> None:
@@ -66,6 +64,44 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
+def _smp_count(argv: list[str]) -> int | None:
+    for i, a in enumerate(argv):
+        if a == "-smp" and i + 1 < len(argv):
+            v = argv[i + 1]
+            m = re.match(r"(\d+)", v) or re.search(r"(?:cpus|sockets)=(\d+)", v)
+            if m:
+                return int(m.group(1))
+    return None
+
+
+def _asm_context(src: str, name: str, pc: int) -> dict | None:
+    """Find a user-space pc in the program's objdump -S listing (x.asm / user/x.asm)
+    and return the source lines just above it."""
+    for cand in (f"{name}.asm", f"_{name}.asm", f"user/{name}.asm", f"user/_{name}.asm"):
+        path = os.path.join(src, cand)
+        if not name or not os.path.exists(path):
+            continue
+        try:
+            with open(path, errors="replace") as f:
+                lines = f.read().splitlines()
+        except OSError:
+            return None
+        key = f"{pc:x}:"
+        for i, line in enumerate(lines):
+            if line.strip().startswith(key):
+                is_insn = lambda l: re.match(r"\s*[0-9a-f]+:\s", l) is not None
+                j = i - 1
+                while j >= 0 and i - j < 60 and is_insn(lines[j]):  # skip back over instructions
+                    j -= 1
+                src_lines = []
+                while j >= 0 and len(src_lines) < 6 and not is_insn(lines[j]):
+                    src_lines.insert(0, lines[j])
+                    j -= 1
+                return {"file": cand, "source": [l for l in src_lines if l.strip()], "insn": line.strip()}
+        return {"file": cand, "source": [], "insn": None}
+    return None
+
+
 def _mem_size_bytes(argv: list[str]) -> int:
     for i, a in enumerate(argv):
         if a == "-m" and i + 1 < len(argv):
@@ -82,11 +118,16 @@ def _mem_size_bytes(argv: list[str]) -> int:
 
 class Session:
     def __init__(self, profile, cpus: int | None = None, build: bool = True,
-                 gdb: str | None = None, stop_at_start: bool = False):
+                 gdb: str | None = None, stop_at_start: bool = False, lens: "lensmod.Lens | None" = None):
         self.profile = profile
+        self.lens = None
+        self.lens_bps: set[int] = set()
+        self.lens_notes: list[str] = []
+        if lens is not None:
+            self._adopt_lens(lens)
         self.cpus = cpus
         self.do_build = build
-        self.gdb_path = gdb or shutil.which("gdb") or shutil.which("gdb-multiarch") or "gdb"
+        self.gdb_path = gdb or next((p for p in map(shutil.which, profile.gdb_candidates) if p), "gdb")
         self.stop_at_start = stop_at_start
         self.state = "idle"  # idle|building|booting|running|stopped|exited|error
         self.broadcast: Callable[[dict], Awaitable[None]] = self._noop
@@ -151,6 +192,8 @@ class Session:
         self._tasks.append(asyncio.create_task(self._events_loop(gen)))
         if self.stop_at_start:
             await self.break_insert("main")
+        if self.lens:
+            await self._apply_lens_gdb()
         await self._resume("-exec-continue")
 
     async def stop(self) -> None:
@@ -217,6 +260,7 @@ class Session:
     async def _start_qemu(self) -> None:
         argv = self.profile.qemu_argv(self.cpus)
         size = _mem_size_bytes(argv)
+        self.profile.ncpus_hint = _smp_count(argv)
         self.gdb_port = _free_port()
         # guest RAM lives in a file we can mmap: tmpfs if it has room (Docker's
         # default /dev/shm is only 64 MB), otherwise our temp directory
@@ -254,7 +298,7 @@ class Session:
             if self.qemu.returncode is not None:
                 raise RuntimeError("QEMU exited during startup (see console)")
             await asyncio.sleep(0.05)
-        self.mem = PhysMem(self.ram_path, size)
+        self.mem = PhysMem(self.ram_path, size, base=self.profile.ram_base)
 
     async def _qemu_reader(self, gen: int) -> None:
         q = self.qemu
@@ -270,7 +314,7 @@ class Session:
             buf = (buf + text)[-4096:]
             fault = self.profile.parse_console_fault(buf)
             if fault:
-                buf = ""
+                buf = buf[fault.pop("end", len(buf)):]
                 await self._on_user_fault(fault)
         await q.wait()
         if gen == self._gen:
@@ -284,7 +328,7 @@ class Session:
         except OSError:
             pass
         detail = f"QEMU exited (code {rc})"
-        if self._triple_fault_logged() and not self.crash:
+        if self.profile.has_triple_fault and self._triple_fault_logged() and not self.crash:
             self.crash = self._triple_fault_report(None)
             await self.broadcast({"type": "crash", "crash": self.crash})
             detail = "triple fault"
@@ -372,7 +416,7 @@ class Session:
                 await g.console(f"python import {mod}")
             except MIError as e:
                 await self._console(f"[kscope] trace support unavailable: {e}\n")
-        rec = await g.cmd("-break-insert *panic")  # exact entry: the message is still in %rdi
+        rec = await g.cmd("-break-insert *panic")  # exact entry: the message is still in arg0
         self.internal_bps[int(rec["results"]["bkpt"]["number"])] = "panic"
         for grp in sorted(self.trace_groups):
             await g.console(f"kscope-trace {grp} on")
@@ -387,8 +431,8 @@ class Session:
                 asyncio.ensure_future(self.broadcast({"type": "running"}))
         elif cls == "stopped":
             self._stopped_evt.set()
-            if self._transient > 0:
-                return
+            if self._transient > 0 or self.state == "booting":
+                return  # internal stops, and the one from connecting at startup
             asyncio.ensure_future(self._handle_stop(res, self._gen))
 
     async def _resume(self, cmd: str) -> None:
@@ -402,7 +446,7 @@ class Session:
             return
         if action == "pause":
             if self.state == "running":
-                await self.gdb.cmd("-exec-interrupt")
+                await self._interrupt()
             return
         if self.state != "stopped":
             return
@@ -416,6 +460,23 @@ class Session:
             c += f" --thread {thread}"
         await self._resume(c)
 
+    async def _interrupt(self) -> None:
+        """Stop the target. gdb can drop an interrupt that arrives while it is
+        auto-continuing from a trace breakpoint, so retry until it stops."""
+        self._stopped_evt.clear()
+        if self.trace_groups:
+            await self.gdb.console("kscope-pause on")  # stop at the next trace point
+        for attempt in range(5):
+            await self.gdb.cmd("-exec-interrupt")
+            try:
+                await asyncio.wait_for(self._stopped_evt.wait(), 1.0 + attempt)
+                if self.trace_groups:
+                    await self.gdb.console("kscope-pause off")
+                return
+            except asyncio.TimeoutError:
+                continue
+        raise MIError("the target did not stop after repeated interrupts")
+
     async def _with_stopped(self, fn: Callable[[], Awaitable[Any]]) -> Any:
         """Run fn with the target stopped, resuming afterwards if it was running."""
         async with self._ops_lock:
@@ -423,9 +484,7 @@ class Session:
                 return await fn()
             self._transient += 1
             try:
-                self._stopped_evt.clear()
-                await self.gdb.cmd("-exec-interrupt")
-                await asyncio.wait_for(self._stopped_evt.wait(), 5)
+                await self._interrupt()
                 result = await fn()
                 await self.gdb.cmd("-exec-continue")
                 return result
@@ -458,9 +517,81 @@ class Session:
 
     TRACE_GROUPS = ("syscalls", "switches", "traps")
 
+    # ---------------------------------------------------------- lenses
+    def _require(self, feature: str) -> None:
+        if self.lens and self.lens.disabled(feature):
+            raise ValueError(f"{lensmod.FEATURES[feature]} is turned off by the "
+                             f"'{self.lens.title}' lens")
+
+    def _adopt_lens(self, lens: "lensmod.Lens | None") -> None:
+        self.lens = lens
+        self.profile.extra_hints = [(h["match"], h["text"]) for h in (lens.hints if lens else [])]
+
+    async def _apply_lens_gdb(self) -> None:
+        """Set the lens's breakpoints and trace groups (target may be running)."""
+        self.lens_notes = []
+        for n in list(self.lens_bps):
+            if n in self.breakpoints:
+                try:
+                    await self.break_delete(n)
+                except MIError:
+                    pass
+        self.lens_bps.clear()
+        if not self.lens:
+            await self.broadcast({"type": "lens", **self.lens_info()})
+            return
+        for loc in self.lens.breakpoints:
+            try:
+                bp = await self.break_insert(loc)
+                bp["lens"] = True
+                self.lens_bps.add(bp["number"])
+            except MIError as e:
+                self.lens_notes.append(f"breakpoint {loc} not set yet: {e} (fine if you have not written it yet)")
+        for g in self.lens.trace:
+            if g not in self.trace_groups:
+                try:
+                    await self.set_trace(g, True)
+                except (MIError, ValueError) as e:
+                    self.lens_notes.append(f"trace {g}: {e}")
+        await self.broadcast({"type": "lens", **self.lens_info()})
+
+    async def set_lens(self, name: str | None) -> dict:
+        lens = lensmod.resolve(self.profile.src, name) if name else None
+        if lens and lens.profile and lens.profile != self.profile.name:
+            raise ValueError(f"lens '{lens.title}' is for {lens.profile}, not {self.profile.name}")
+        self._adopt_lens(lens)
+        if self.gdb and self.state in ("running", "stopped"):
+            await self._apply_lens_gdb()
+        else:
+            await self.broadcast({"type": "lens", **self.lens_info()})
+        return self.lens_info()
+
+    def lens_info(self) -> dict:
+        try:
+            available = sorted(lensmod.discover(self.profile.src))
+        except OSError:
+            available = []
+        if self.lens and self.lens.id not in available:
+            available.append(self.lens.id)
+        return {"lens": self.lens.to_json() if self.lens else None, "available": available,
+                "notes": self.lens_notes, "features": lensmod.FEATURES}
+
+    async def _eval_watches(self, thread: int) -> list[dict]:
+        if not self.lens or not self.lens.watch or not self.gdb:
+            return []
+        out = []
+        for expr in self.lens.watch[:20]:
+            try:
+                out.append({"expr": expr, "value": await self._gdb_eval(expr, thread, 0)})
+            except (MIError, ValueError) as e:
+                out.append({"expr": expr, "error": str(e)})
+        return out
+
     async def set_trace(self, group: str, on: bool) -> list[str]:
         if group not in self.TRACE_GROUPS:
             raise ValueError(f"unknown trace group {group!r}")
+        if on:
+            self._require(f"timeline.{group}")
         async def go():
             out = await self.gdb.console(f"kscope-trace {group} {'on' if on else 'off'}")
             return out
@@ -497,8 +628,16 @@ class Session:
             stop["error"] = str(e)
         if gen != self._gen:
             return
+        await self._push_snapshot(force=True)
+        procs = (self.last_snapshot or {}).get("procs", [])
+        for t in stop["threads"]:
+            t["pt_root"] = self.profile.pt_root_from_regs(t["regs"])
+            t["reg_notes"] = self.profile.reg_notes(t["regs"], procs)
+        stop["watch"] = await self._eval_watches(thread)
         bk = int(stop["bkptno"]) if stop.get("bkptno") else None
-        if self._triple_fault_logged():
+        if bk is not None and bk < 0:  # an internal trace point stopped for a pause request
+            stop["reason"] = "signal-received"
+        if self.profile.has_triple_fault and self._triple_fault_logged():
             stop["reason"] = "triple-fault"
             self.crash = self._triple_fault_report(stop.get("threads"), thread - 1)
             await self.broadcast({"type": "crash", "crash": self.crash})
@@ -508,14 +647,17 @@ class Session:
             await self.broadcast({"type": "crash", "crash": self.crash})
         self.last_stop = stop
         await self.broadcast({"type": "stopped", "stop": stop})
-        await self._push_snapshot(force=True)
 
     async def _threads_detail(self) -> list[dict]:
         g = self.gdb
         rec = await g.cmd("-thread-info")
         threads = rec["results"].get("threads", [])
-        names = (await g.cmd("-data-list-register-names"))["results"]["register-names"]
-        want = {n: i for i, n in enumerate(names) if n in REG_NAMES}
+        if not getattr(self, "_regmap", None):
+            names = (await g.cmd("-data-list-register-names"))["results"]["register-names"]
+            order = {n: k for k, n in enumerate(self.profile.reg_names)}
+            self._regmap = dict(sorted(((n, i) for i, n in enumerate(names) if n in order),
+                                       key=lambda x: order[x[0]]))
+        want = self._regmap
         regnums = " ".join(str(i) for i in want.values())
         out = []
         for t in threads:
@@ -547,7 +689,8 @@ class Session:
         g = self.gdb
         msg = "?"
         try:
-            v = (await g.cmd(f'-data-evaluate-expression --thread {thread} --frame 0 "(char*)$rdi"'))["results"]["value"]
+            v = (await g.cmd(f'-data-evaluate-expression --thread {thread} --frame 0 '
+                             f'"(char*)${self.profile.arg0_reg}"'))["results"]["value"]
             m = re.search(r'"(.*)"', v)
             msg = m.group(1) if m else v
         except MIError:
@@ -559,31 +702,25 @@ class Session:
         if bt and bt[0].get("func") == "panic":
             bt[0]["args"] = [{"name": "s", "value": f'"{msg}"'}]
         report["bt"] = bt
-        # if the panic came from trap(), decode the trap frame
-        for f in bt:
-            if f.get("func") == "trap":
-                lvl = f["level"]
-                vals = {}
-                for fld in ("trapno", "err", "rip", "cs", "rsp"):
-                    try:
-                        r = await g.cmd(f'-data-evaluate-expression --thread {thread} --frame {lvl} "tf->{fld}"')
-                        vals[fld] = int(r["results"]["value"].split()[0], 0)
-                    except (MIError, ValueError):
-                        pass
-                regs = th["regs"] if th else {}
-                cr2 = int(regs["cr2"], 16) if "cr2" in regs else None
-                cr3 = int(regs["cr3"], 16) & 0x000FFFFFFFFFF000 if "cr3" in regs else None
-                if "trapno" in vals:
-                    report["trap"] = self.profile.explain_trap(vals["trapno"], vals.get("err"), cr2, cr3)
-                    report["trap"]["tf"] = vals
-                    if self.profile.syms and "rip" in vals:
-                        report["trap"]["rip_sym"] = self.profile.syms.fmt(vals["rip"])
-                    if "rip" in vals:
-                        loc = await self._addr_to_line(vals["rip"])
-                        if loc:
-                            report["trap"]["rip_loc"] = loc
-                            report["fault_origin"] = loc
-                break
+
+        async def ev(expr: str, level: int):
+            try:
+                r = await g.cmd(f'-data-evaluate-expression --thread {thread} --frame {level} "{expr}"')
+                return int(r["results"]["value"].split()[0], 0)
+            except (MIError, ValueError, IndexError):
+                return None
+
+        trap = await self.profile.panic_trap(bt, th["regs"] if th else {}, ev)
+        if trap:
+            pc = trap.get("pc")
+            if pc is not None:
+                if self.profile.syms:
+                    trap["pc_sym"] = self.profile.syms.fmt(pc)
+                loc = await self._addr_to_line(pc)
+                if loc:
+                    trap["pc_loc"] = loc
+                    report["fault_origin"] = loc
+            report["trap"] = trap
         # the first frame outside panic() is where the bug was detected; for a
         # kernel trap, the faulting instruction itself is the better origin
         report["origin"] = report.pop("fault_origin", None) or next(
@@ -613,12 +750,11 @@ class Session:
         # try to show the faulting process's page walk while it still exists
         try:
             root = self.profile.pgdir_for_pid(fault["pid"])
-            if root is not None and fault.get("trap", {}).get("trapno") == 14:
-                fault["trap"]["walk"] = self.profile.translate(root, fault["addr"])
+            if root is not None:
+                self.profile.user_fault_walk(fault, root)
         except (BadAddress, KeyError):
             pass
-        if self.profile.syms is not None:
-            fault["note"] = "rip is a user-space address; see the program's .asm file (e.g. _" + fault["name"] + ".asm / " + fault["name"] + ".asm)."
+        fault["source"] = _asm_context(self.profile.src, fault.get("name") or "", fault["pc"])
         fault["time"] = time.time()
         await self.broadcast({"type": "user-fault", "fault": fault})
 
@@ -679,38 +815,75 @@ class Session:
             return {"file": name, "text": f.read()}
 
     def pagetable(self, pid: int | None, cr3: int | None = None) -> dict:
+        self._require("pagetable.tree")
         root = cr3 if cr3 is not None else self.profile.pgdir_for_pid(pid)
         if root is None:
             raise ValueError(f"no page table for pid {pid}")
         return self.profile.walk(root, user_only=False)
 
     def translate(self, pid: int | None, va: int, cr3: int | None = None) -> dict:
+        self._require("pagetable.translate")
         root = cr3 if cr3 is not None else self.profile.pgdir_for_pid(pid)
         if root is None:
             raise ValueError(f"no page table for pid {pid}")
         return self.profile.translate(root, va)
 
-    async def evaluate(self, expr: str, thread: int | None, frame: int | None) -> str:
-        async def go():
-            opts = ""
-            if thread is not None:
-                opts += f" --thread {thread}"
-            if frame is not None:
-                opts += f" --frame {frame}"
-            esc = expr.replace("\\", "\\\\").replace('"', '\\"')
-            r = await self.gdb.cmd(f'-data-evaluate-expression{opts} "{esc}"')
-            return r["results"]["value"]
-        if self.state != "stopped":
-            raise ValueError("pause the kernel to evaluate expressions")
+    def physmap(self) -> dict:
+        pm = self.profile.physmap()
+        if self.lens and self.lens.disabled("physmem.owners"):
+            pm["owners"], pm["refs"] = {}, {}
+            pm["owners_hidden"] = True
+        return pm
+
+    def fs_disk(self) -> dict:
+        d = self.profile.fs_disk()
+        if self.lens and self.lens.disabled("fs.contents"):
+            d["owners"] = {}
+            d["contents_hidden"] = True
+        return d
+
+    def fs_inode(self, inum: int) -> dict:
+        self._require("fs.contents")
+        return self.profile.fs.inode_detail(inum)
+
+    def fs_memory(self) -> dict:
+        return self.profile.fs_memory()
+
+    async def _gdb_eval(self, expr: str, thread: int | None, frame: int | None) -> str:
+        """Evaluate a gdb expression. If it uses a per-CPU (__thread) variable gdb
+        cannot see, such as xv6-x86_64's `proc`, retry with $myproc()/$mycpu()."""
         if re.search(r"\$_shell\b", expr):
             raise ValueError("expressions may not run host commands")
-        return await go()
+        opts = (f" --thread {thread}" if thread is not None else "") + (f" --frame {frame}" if frame is not None else "")
+
+        async def run(e: str) -> str:
+            esc = e.replace("\\", "\\\\").replace('"', '\\"')
+            return (await self.gdb.cmd(f'-data-evaluate-expression{opts} "{esc}"'))["results"]["value"]
+        try:
+            return await run(expr)
+        except MIError as e:
+            if "thread-local" not in str(e):
+                raise
+            alt = re.sub(r"(?<![\w.>$])(?<!struct )\b(proc|cpu)\b(?!\s*\()", r"$my\1()", expr)
+            if alt == expr:
+                raise
+            return f"{await run(alt)}    [as {alt}: proc and cpu are per-CPU variables]"
+
+    async def evaluate(self, expr: str, thread: int | None, frame: int | None) -> str:
+        self._require("cpu.eval")
+        if self.state != "stopped":
+            raise ValueError("pause the kernel to evaluate expressions")
+        return await self._gdb_eval(expr, thread, frame)
 
     def hello(self) -> dict:
         """Everything a newly connected client needs."""
         return {
             "type": "hello",
-            "profile": {"name": self.profile.name, "title": self.profile.title, "src": self.profile.src},
+            "profile": {"name": self.profile.name, "title": self.profile.title, "src": self.profile.src,
+                        "states": self.profile.state_names() if self.layout else [],
+                        "pt_levels": self.profile.fmt.levels, "pt_format": self.profile.fmt.name,
+                        "pt_shifts": self.profile.fmt.shifts, "va_bits": self.profile.fmt.va_bits},
+            **self.lens_info(),
             "state": self.state,
             "files": self.profile.source_files(),
             "console": self.console_tail,

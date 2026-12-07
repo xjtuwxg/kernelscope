@@ -1,0 +1,17 @@
+title = "HW1: utilities and system calls"
+profile = "xv6-x86_64"
+description = """
+Follow a system call from the user program into the kernel and back.
+Syscall tracing is **off** in this lens, because it prints what your `trace` syscall must print.
+Use breakpoints and the CPU & Stack tab to watch `syscall()` dispatch instead."""
+tabs = ["overview", "cpu", "timeline", "crash"]
+default_tab = "cpu"
+disable = ["timeline.syscalls"]
+trace = ["switches"]
+watch = ["proc->name", "proc->pid", "proc->tf->rax"]
+checklist = [
+  "Type `syscall` into **break at**, run `echo hi`, and find the system-call number in `proc->tf->rax` (Watch box).",
+  "Step into the handler with Step (F11) and find where its return value is stored.",
+  "Run `pingpong`: in the Timeline, see parent and child take turns on the CPUs.",
+  "Check that `fork()` copies your trace mask: compare the parent's and child's extra column in the process table.",
+]

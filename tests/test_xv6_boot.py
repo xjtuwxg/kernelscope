@@ -1,78 +1,127 @@
-"""End-to-end test: boot a real xv6 under kscope and inspect it.
+"""End-to-end tests: boot a real xv6 under kscope and inspect it.
 
-Runs only when QEMU and gdb are installed and KSCOPE_XV6 points at an
-xv6 (x86-64) source tree:
+They run only when the tools are installed and these variables point at kernel trees:
 
-    KSCOPE_XV6=~/xv6-public python -m unittest tests.test_xv6_boot
+    KSCOPE_XV6=~/xv6-public          (xv6 for x86-64)
+    KSCOPE_XV6_RISCV=~/xv6-riscv     (MIT xv6-riscv)
+
+    python -m unittest tests.test_xv6_boot
 """
 
 import asyncio
+import json
 import os
 import shutil
+import tempfile
 import unittest
 
 from kscope.profiles import detect_profile
 from kscope.session import Session
 
-XV6 = os.environ.get("KSCOPE_XV6")
+
+async def _until(cond, timeout=40):
+    for _ in range(int(timeout * 10)):
+        if cond():
+            return True
+        await asyncio.sleep(0.1)
+    return False
 
 
-@unittest.skipUnless(XV6 and shutil.which("qemu-system-x86_64") and shutil.which("gdb"),
-                     "set KSCOPE_XV6 and install qemu + gdb to run")
-class Xv6BootTest(unittest.TestCase):
-    def test_boot_inspect_trace(self):
+class _Boot:
+    src = None
+    qemu = None
+    gdb = None
+
+    def test_boot_inspect(self):
         asyncio.run(self._run())
 
     async def _run(self):
-        msgs = []
+        prof = detect_profile(self.src)
+        self.assertIsNotNone(prof, f"{self.src} is not a supported kernel tree")
+        s = Session(prof(self.src), build=True)
 
         async def bc(m):
-            msgs.append(m)
-
-        async def until(cond, timeout=30):
-            for _ in range(int(timeout * 10)):
-                if cond():
-                    return True
-                await asyncio.sleep(0.1)
-            return False
-
-        prof = detect_profile(XV6)
-        self.assertIsNotNone(prof, "not an xv6 x86-64 tree")
-        s = Session(prof(XV6), build=True)
+            pass
         s.broadcast = bc
+        lens_dir = tempfile.mkdtemp()
         try:
             await s.start()
-            self.assertTrue(await until(lambda: s.console_tail.rstrip().endswith("$")), s.console_tail[-500:])
+            self.assertTrue(await _until(lambda: s.console_tail.rstrip().endswith("$")), s.console_tail[-800:])
 
-            # live snapshot while running: init and sh exist and are sleeping
+            # live snapshot while running
             await s._push_snapshot(force=True)
             procs = {p["name"]: p for p in s.last_snapshot["procs"]}
             self.assertEqual(procs["init"]["state"], "SLEEPING")
             self.assertEqual(procs["sh"]["parent"], procs["init"]["pid"])
+            self.assertGreater(s.last_snapshot["mem"]["free_pages"], 1000)
 
-            # tracing records syscalls with names and return values
+            # tracing records named syscalls with return values
             await s.set_trace("syscalls", True)
             await s.console_input("echo hi\n")
-            self.assertTrue(await until(lambda: any(e.get("sys") == "write" for e in s.events)))
+            self.assertTrue(await _until(lambda: any(e.get("sys") == "write" for e in s.events)))
             self.assertTrue(any(e["kind"] == "sysret" for e in s.events))
+
+            # pausing works even while trace points fire
+            await s.run_control("pause")
+            self.assertTrue(await _until(lambda: s.state == "stopped" and s.last_stop is not None, 15))
+            t = s.last_stop["threads"][0]
+            self.assertTrue(t["regs"])
+            self.assertIsNotNone(t["pt_root"])
             await s.set_trace("syscalls", False)
 
-            # breakpoint + stop details
-            await s.break_insert("sys_getpid")
-            await s.break_delete(next(iter(s.breakpoints)))
-            await s.run_control("pause")
-            self.assertTrue(await until(lambda: s.state == "stopped"))
-            self.assertTrue(await until(lambda: s.last_stop is not None))
-            self.assertTrue(all("rip" in t["regs"] for t in s.last_stop["threads"]))
+            # per-process expressions work on both architectures
+            expr = "proc[1].name" if "riscv" in prof.name else "ptable.proc[1].name"
+            self.assertIn('"sh"', await s.evaluate(expr, None, None))
 
-            # page tables and the physical map
+            # page tables and physical frames
             walk = s.translate(procs["sh"]["pid"], 0x1000)
-            self.assertTrue(walk["ok"])
-            pm = s.profile.physmap()
+            self.assertTrue(walk["ok"], walk)
+            self.assertTrue(walk["perms"]["user"])
+            pm = s.physmap()
             self.assertGreater(pm["counts"]["user"], 0)
             self.assertGreater(pm["counts"]["page table"], 0)
+
+            # file system: disk and caches
+            d = s.fs_disk()
+            self.assertEqual(d["problems"], [])
+            names = [c["name"] for c in d["tree"]["children"]]
+            self.assertIn("README", names)
+            big = max(d["inodes"], key=lambda i: i["size"])
+            det = s.fs_inode(big["inum"])
+            self.assertIn("indirect", det["blocks"])
+            m = s.fs_memory()
+            self.assertTrue(any(b["valid"] for b in m["bcache"]))
+            self.assertTrue(m["files"])
+
+            # a lens: hides the page-table tree and adds a watch
+            path = os.path.join(lens_dir, "hw.json")
+            with open(path, "w") as f:
+                json.dump({"title": "test lens", "disable": ["pagetable.tree"], "watch": ["ticks"]}, f)
+            info = await s.set_lens(path)
+            self.assertEqual(info["lens"]["title"], "test lens")
+            with self.assertRaises(ValueError):
+                s.pagetable(procs["sh"]["pid"])
+            await s.set_lens(None)
+            self.assertIn("entries", s.pagetable(procs["sh"]["pid"]))
         finally:
+            shutil.rmtree(lens_dir, ignore_errors=True)
             await s.shutdown()
+
+
+X86 = os.environ.get("KSCOPE_XV6")
+RV = os.environ.get("KSCOPE_XV6_RISCV")
+
+
+@unittest.skipUnless(X86 and shutil.which("qemu-system-x86_64") and shutil.which("gdb"),
+                     "set KSCOPE_XV6 and install qemu-system-x86_64 + gdb")
+class Xv6X86BootTest(_Boot, unittest.TestCase):
+    src = X86
+
+
+@unittest.skipUnless(RV and shutil.which("qemu-system-riscv64") and shutil.which("gdb-multiarch"),
+                     "set KSCOPE_XV6_RISCV and install qemu-system-riscv64 + gdb-multiarch")
+class Xv6RiscvBootTest(_Boot, unittest.TestCase):
+    src = RV
 
 
 if __name__ == "__main__":

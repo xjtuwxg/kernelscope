@@ -11,6 +11,7 @@ kernel, including fields they added.
 from __future__ import annotations
 
 import mmap
+import os
 import struct
 from typing import Any, Callable
 
@@ -20,25 +21,33 @@ class BadAddress(Exception):
 
 
 class PhysMem:
-    def __init__(self, path: str, size: int):
+    """Guest RAM, by physical address. ``base`` is where RAM starts in the guest's
+    physical address space (0 on a PC, 0x80000000 on RISC-V virt)."""
+
+    def __init__(self, path: str, size: int, base: int = 0):
         self._f = open(path, "rb")
         self.size = size
+        self.base = base
         self.m = mmap.mmap(self._f.fileno(), size, access=mmap.ACCESS_READ)
 
+    def _off(self, pa: int, n: int) -> int:
+        off = pa - self.base
+        if off < 0 or off + n > self.size:
+            raise BadAddress(f"physical address 0x{pa:x} is outside RAM")
+        return off
+
+    def contains(self, pa: int) -> bool:
+        return self.base <= pa < self.base + self.size
+
     def read(self, pa: int, n: int) -> bytes:
-        if pa < 0 or pa + n > self.size:
-            raise BadAddress(f"physical address 0x{pa:x} out of RAM")
-        return self.m[pa:pa + n]
+        off = self._off(pa, n)
+        return self.m[off:off + n]
 
     def u64(self, pa: int) -> int:
-        if pa < 0 or pa + 8 > self.size:
-            raise BadAddress(f"physical address 0x{pa:x} out of RAM")
-        return struct.unpack_from("<Q", self.m, pa)[0]
+        return struct.unpack_from("<Q", self.m, self._off(pa, 8))[0]
 
     def u64s(self, pa: int, count: int) -> tuple:
-        if pa < 0 or pa + 8 * count > self.size:
-            raise BadAddress(f"physical address 0x{pa:x} out of RAM")
-        return struct.unpack_from(f"<{count}Q", self.m, pa)
+        return struct.unpack_from(f"<{count}Q", self.m, self._off(pa, 8 * count))
 
     def close(self) -> None:
         try:
@@ -46,6 +55,28 @@ class PhysMem:
             self._f.close()
         except Exception:
             pass
+
+
+class FileMem:
+    """A read-only byte image (e.g. a disk image) with the PhysMem interface."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self._f = open(path, "rb")
+        self.size = os.fstat(self._f.fileno()).st_size
+        self.base = 0
+
+    def read(self, off: int, n: int) -> bytes:
+        if off < 0 or off + n > self.size:
+            raise BadAddress(f"offset 0x{off:x} is outside {os.path.basename(self.path)}")
+        self._f.seek(off)
+        return self._f.read(n)
+
+    def u64(self, off: int) -> int:
+        return struct.unpack("<Q", self.read(off, 8))[0]
+
+    def close(self) -> None:
+        self._f.close()
 
 
 _INT_FMT = {1: "B", 2: "H", 4: "I", 8: "Q"}

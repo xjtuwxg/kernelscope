@@ -1,11 +1,12 @@
 // kscope web UI entry point: top bar, source view, console, tabs.
-import { S, on, emit, call, connect, h, toast } from "./core.js";
+import { S, on, emit, call, connect, h, toast, featureOff } from "./core.js";
 import { initOverview } from "./views/overview.js";
 import { initCpu } from "./views/cpu.js";
 import { initPageTable } from "./views/pagetable.js";
 import { initPhysMem } from "./views/physmem.js";
 import { initTimeline } from "./views/timeline.js";
 import { initCrash } from "./views/crash.js";
+import { initFs } from "./views/fs.js";
 
 const $ = (s) => document.querySelector(s);
 
@@ -253,6 +254,36 @@ function initTabs() {
   on("crash", () => { if (S.crash && S.crash !== lastCrash) { lastCrash = S.crash; showTab("crash"); } });
 }
 
+// ================================================================ lenses
+function initLens() {
+  const sel = $("#lens-select");
+  let applied = undefined;
+  const render = () => {
+    const cur = S.lens?.id || "";
+    sel.innerHTML = "";
+    sel.append(h("option", { value: "" }, S.lensAvailable.length ? "none" : "none available"));
+    for (const id of S.lensAvailable) sel.append(h("option", { value: id }, id));
+    sel.value = cur;
+    sel.disabled = !S.lensAvailable.length;
+    // visible tabs
+    const tabs = S.lens?.tabs;
+    for (const b of document.querySelectorAll("#tabs button")) {
+      b.style.display = !tabs || tabs.includes(b.dataset.tab) || b.dataset.tab === "crash" ? "" : "none";
+    }
+    if (applied !== cur) {
+      applied = cur;
+      const active = document.querySelector("#tabs button.active");
+      if (S.lens?.default_tab) showTab(S.lens.default_tab);
+      else if (active && active.style.display === "none") showTab("overview");
+    }
+  };
+  sel.onchange = async () => {
+    try { await call("lens", { id: sel.value || null }); toast(sel.value ? `Lens: ${sel.value}` : "Lens off"); }
+    catch (e) { toast(e.message, true); render(); }
+  };
+  on("lens", render);
+}
+
 // ================================================================ boot
 initTopbar();
 initSource();
@@ -264,4 +295,6 @@ initPageTable($("#tab-pagetable"));
 initPhysMem($("#tab-physmem"));
 initTimeline($("#tab-timeline"));
 initCrash($("#tab-crash"));
+initFs($("#tab-fs"));
+initLens();
 connect();

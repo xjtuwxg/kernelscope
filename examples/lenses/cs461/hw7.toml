@@ -1,0 +1,14 @@
+title = "HW7: large files (double-indirect blocks)"
+profile = "xv6-x86_64"
+description = """
+Click a file in File System to see its block pointers: direct, indirect, and your new
+double-indirect block. The consistency check flags blocks outside the data area, blocks
+claimed twice, and bitmap disagreements: typical double-indirect bugs."""
+tabs = ["overview", "cpu", "fs", "crash"]
+default_tab = "fs"
+checklist = [
+  "Check the inode layout line: it should now say `+ 1 double-indirect`.",
+  "Write a big file (e.g. `bigfile`), then open it: the double-indirect block lists its indirect blocks.",
+  "No consistency problems should be reported after the test.",
+  "Max size for the file should match your MAXFILE.",
+]

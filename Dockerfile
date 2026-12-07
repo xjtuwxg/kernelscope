@@ -1,4 +1,4 @@
-# kscope + everything needed to build and run xv6 (x86-64), on any host.
+# kscope + everything needed to build and run xv6 (x86-64 and RISC-V), on any host.
 #
 #   docker build -t kscope .
 #   cd your-xv6-dir
@@ -6,16 +6,17 @@
 #   open http://localhost:8461
 #
 # Works on Apple Silicon too: the image is arm64 there and uses the
-# x86-64 cross compiler (QEMU emulates the x86-64 guest either way).
+# x86-64 cross compiler (QEMU emulates the guest either way).
 FROM ubuntu:24.04
 
 ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        make gcc libc6-dev perl qemu-system-x86 python3 python3-aiohttp \
+        make gcc libc6-dev perl python3 python3-aiohttp \
+        qemu-system-x86 qemu-system-misc gdb-multiarch gcc-riscv64-linux-gnu \
     && if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
            apt-get install -y --no-install-recommends gdb; \
        else \
-           apt-get install -y --no-install-recommends gcc-x86-64-linux-gnu binutils-x86-64-linux-gnu gdb-multiarch; \
+           apt-get install -y --no-install-recommends gcc-x86-64-linux-gnu binutils-x86-64-linux-gnu; \
        fi \
     && rm -rf /var/lib/apt/lists/*
 
