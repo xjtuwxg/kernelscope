@@ -1,0 +1,121 @@
+"""Command line entry point: ``kscope [xv6] [DIR]``."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import os
+import shutil
+import signal
+import sys
+import webbrowser
+
+from . import __version__
+from .profiles import PROFILES, detect_profile
+
+
+def _check_tools(gdb: str | None) -> list[str]:
+    missing = []
+    if not shutil.which("qemu-system-x86_64"):
+        missing.append("qemu-system-x86_64 (install QEMU)")
+    if not (gdb or shutil.which("gdb") or shutil.which("gdb-multiarch")):
+        missing.append("gdb (with Python support)")
+    if not shutil.which("make"):
+        missing.append("make")
+    return missing
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="kscope",
+        description="Visualize and debug a teaching kernel (xv6) running in QEMU, in your browser.")
+    ap.add_argument("target", nargs="?", default=".",
+                    help="kernel source directory (default: current directory). "
+                         "You may prefix a profile name, e.g. 'kscope xv6 path/'")
+    ap.add_argument("dir", nargs="?", help=argparse.SUPPRESS)
+    ap.add_argument("--profile", choices=sorted(PROFILES), help="force an OS profile")
+    ap.add_argument("--port", type=int, default=None, help="web UI port (default: 8461, or the next free one)")
+    ap.add_argument("--host", default="127.0.0.1",
+                    help="bind address (default 127.0.0.1; use 0.0.0.0 inside Docker)")
+    ap.add_argument("--cpus", type=int, help="number of CPUs (default: the Makefile's)")
+    ap.add_argument("--no-build", action="store_true", help="do not run make first")
+    ap.add_argument("--no-browser", action="store_true", help="do not open a browser")
+    ap.add_argument("--stop-at-main", action="store_true", help="stop at the kernel's main()")
+    ap.add_argument("--gdb", help="gdb binary to use (default: gdb or gdb-multiarch)")
+    ap.add_argument("--version", action="version", version=f"kscope {__version__}")
+    args = ap.parse_args(argv)
+
+    target, src = args.target, args.dir
+    profile_name = args.profile
+    if src is None:
+        if target in PROFILES or target == "xv6":
+            profile_name = profile_name or target
+            src = "."
+        else:
+            src = target
+    else:
+        profile_name = profile_name or target
+    src = os.path.abspath(src)
+
+    missing = _check_tools(args.gdb)
+    if missing:
+        print("kscope: missing required tools:\n  - " + "\n  - ".join(missing), file=sys.stderr)
+        return 2
+    prof_cls = PROFILES.get(profile_name) if profile_name and profile_name != "xv6" else detect_profile(src)
+    if prof_cls is None:
+        print(f"kscope: {src} does not look like a supported kernel tree "
+              f"(supported: {', '.join(sorted(PROFILES))})", file=sys.stderr)
+        return 2
+
+    from aiohttp import web
+
+    from .server import Server
+    from .session import Session
+
+    profile = prof_cls(src)
+    session = Session(profile, cpus=args.cpus, build=not args.no_build, gdb=args.gdb,
+                      stop_at_start=args.stop_at_main)
+    server = Server(session)
+
+    async def run() -> None:
+        runner = web.AppRunner(server.app())
+        await runner.setup()
+        ports = [args.port] if args.port else list(range(8461, 8481))
+        for port in ports:
+            try:
+                site = web.TCPSite(runner, args.host, port)
+                await site.start()
+                break
+            except OSError:
+                if port == ports[-1]:
+                    print(f"kscope: port {port} is in use (is another kscope running?). "
+                          f"Try --port N.", file=sys.stderr)
+                    await runner.cleanup()
+                    return
+        url = f"http://{'localhost' if args.host in ('127.0.0.1', '0.0.0.0') else args.host}:{port}/"
+        print(f"kscope {__version__}: {profile.title} at {src}")
+        print(f"  open {url}   (Ctrl-C to quit)")
+        if not args.no_browser:
+            try:
+                webbrowser.open(url)
+            except Exception:
+                pass
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, stop.set)
+            except NotImplementedError:
+                pass
+        asyncio.create_task(session.start())
+        await stop.wait()
+        print("\nkscope: shutting down")
+        await session.shutdown()
+        await runner.cleanup()
+
+    asyncio.run(run())
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

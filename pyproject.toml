@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kscope"
+version = "0.1.0"
+description = "See inside a teaching kernel while it runs: a web-based visual debugger for xv6 on QEMU"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+dependencies = ["aiohttp>=3.8"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Topic :: Education",
+  "Topic :: Software Development :: Debuggers",
+  "Topic :: System :: Operating System Kernels",
+]
+
+[project.scripts]
+kscope = "kscope.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["kscope*"]
+
+[tool.setuptools.package-data]
+kscope = ["web/*", "web/**/*", "gdbside/*.py"]

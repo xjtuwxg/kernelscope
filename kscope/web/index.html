@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>kscope</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header id="topbar">
+  <div class="brand"><span class="logo">◉</span> kscope <span id="profile-title" class="muted"></span></div>
+  <div id="state-pill" class="pill">connecting…</div>
+  <div class="controls">
+    <button data-act="continue" title="Continue (F5)">▶ Continue</button>
+    <button data-act="pause" title="Pause (F6)">❚❚ Pause</button>
+    <span class="sep"></span>
+    <button data-act="step" title="Step into (F11)">Step</button>
+    <button data-act="next" title="Step over (F10)">Next</button>
+    <button data-act="finish" title="Step out (Shift+F11)">Finish</button>
+    <button data-act="stepi" title="One instruction">Stepi</button>
+    <span class="sep"></span>
+    <label class="cpu-pick">CPU <select id="cpu-select"></select></label>
+    <span class="sep"></span>
+    <button id="restart" title="Rebuild and reboot">⟲ Rebuild &amp; reboot</button>
+  </div>
+  <div id="detail" class="muted"></div>
+</header>
+
+<main id="layout">
+  <section id="left">
+    <div id="source-pane" class="pane">
+      <div class="pane-head">
+        <input id="file-filter" placeholder="Open file…" list="file-list" autocomplete="off">
+        <datalist id="file-list"></datalist>
+        <span id="source-title" class="muted"></span>
+        <span class="grow"></span>
+        <input id="break-input" placeholder="break at: func or file:line" autocomplete="off">
+      </div>
+      <div id="source" class="code" tabindex="0"></div>
+    </div>
+    <div id="splitter" title="drag to resize"></div>
+    <div id="console-pane" class="pane">
+      <div class="pane-head">
+        <span class="title">Console</span><span class="muted">click here, then type (Ctrl-P lists processes)</span>
+        <span class="grow"></span><button id="console-clear" class="small">clear</button>
+      </div>
+      <pre id="console" tabindex="0"></pre>
+    </div>
+  </section>
+
+  <section id="right" class="pane">
+    <nav id="tabs">
+      <button data-tab="overview" class="active">Overview</button>
+      <button data-tab="cpu">CPU &amp; Stack</button>
+      <button data-tab="pagetable">Page Tables</button>
+      <button data-tab="physmem">Physical Memory</button>
+      <button data-tab="timeline">Timeline</button>
+      <button data-tab="crash" id="crash-tab">Crash</button>
+    </nav>
+    <div id="tab-overview" class="tab active"></div>
+    <div id="tab-cpu" class="tab"></div>
+    <div id="tab-pagetable" class="tab"></div>
+    <div id="tab-physmem" class="tab"></div>
+    <div id="tab-timeline" class="tab"></div>
+    <div id="tab-crash" class="tab"></div>
+  </section>
+</main>
+<div id="toast"></div>
+<div id="tooltip"></div>
+<script type="module" src="/static/app.js"></script>
+</body>
+</html>
